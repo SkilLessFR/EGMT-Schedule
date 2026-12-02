@@ -763,23 +763,22 @@ function countValidationHardIssues(
   });
 
   // For colleague-to-colleague swaps, enforce genuine labor-safety & staffing blockers:
-  // - > 5 consecutive working days
-  // - Night followed directly by Day without rest (0h turnaround)
-  // - Day + Night mixed inside a single contiguous block without rest (checked via shared hasMixedBlocks; M+A is legal)
-  // - Exact monthly working-day norm & 24/7 daily coverage & fixed-staff rules
-  // Generator-only preferences (> 3d rest, 1-2d short blocks, A->M->N->A cycle order, 1d post-N rest when >= 24h)
+  // - > 5 consecutive working days (H1)
+  // - Post-Night rest < 2 days or Night directly followed by Day (H2 & H3)
+  // - Day + Night mixed inside a single contiguous block without rest (H4 part 1 via hasMixedBlocks; M+A is legal)
+  // - Exact monthly working-day norm & 24/7 daily coverage & fixed-staff rules (H5 & H6)
+  // Generator-only preferences (> 3d rest, 1-2d short blocks, A->M->N->A cycle order, 1d non-Night rest)
   // are tracked as `soft` ranking penalties rather than blocking valid swaps.
   let over5StreakCount = 0;
-  let zeroRestAfterNightCount = 0;
+  let postNightViolationCount = 0;
   let softCount = 0;
 
   for (const w of rep.warnings) {
-    if (w.includes('consecutive work days')) {
+    if (w.includes('consecutive work days') || w.includes('1-day blocks are not allowed')) {
       over5StreakCount++;
-    } else if (w.startsWith('Night shift on ') && w.includes('without rest')) {
-      zeroRestAfterNightCount++;
+    } else if (w.startsWith('Night shift on ')) {
+      postNightViolationCount++;
     } else if (
-      w.startsWith('Night shift on ') ||
       w.startsWith('Shift sequence violation') ||
       w.startsWith('Short work block') ||
       w.includes('two-day work blocks') ||
@@ -801,7 +800,7 @@ function countValidationHardIssues(
 
   const hard =
     over5StreakCount +
-    zeroRestAfterNightCount +
+    postNightViolationCount +
     dayNightMixedCount +
     rep.workDaysMismatchCount +
     (rep.fixedStaffViolationCount ?? 0) +
@@ -840,6 +839,7 @@ export function findShiftTransformationPreview(
   month: number,
   year: number,
   simulationVariant: number = 0,
+  focusIsoDate?: string,
 ): ShiftTransformationResult {
   const requestedShift = shiftKey(targetShift);
   if (requestedShift === 'MID' || requestedShift === 'OFF') {
@@ -1037,13 +1037,164 @@ export function findShiftTransformationPreview(
     return null;
   };
 
-  // Pass 1: Whole-block swaps (same-date, date-shifted same-length, AND ±1d unequal blocks with 1 settlement day)
+  // Settle ±1d or ±2d unequal block swaps by:
+  // 1) for ±1d, trying a direct 1-day compensating swap between employee and candidate;
+  // 2) trimming `absDiff` surplus days from the gainer (prioritizing >5d streak edges) and
+  //    extending `absDiff` adjacent OFF days on existing M/A blocks for the loser.
+  const trySettleUnequalBlockSwap = (
+    baseSwapped: Record<string, Record<string, string>>,
+    candidate: string,
+    rDates: string[],
+    cDates: string[],
+    rShift: string,
+    lenDiff: number
+  ) => {
+    const rSet = new Set(rDates);
+    const cSet = new Set(cDates);
+    const absDiff = Math.abs(lenDiff);
+
+    if (absDiff === 1) {
+      for (const { isoDate: sDate } of monthDates) {
+        if (rSet.has(sDate) || cSet.has(sDate)) continue;
+        const rS = shiftKey(baseSwapped[employee]?.[sDate] ?? 'OFF');
+        const cS = shiftKey(baseSwapped[candidate]?.[sDate] ?? 'OFF');
+        if (lenDiff === 1 && isWorkingShift(rS) && rS !== 'MID' && cS === 'OFF') {
+          const settled = swapEmployeeShifts(baseSwapped, employee, candidate, [sDate]);
+          const evalRes = evaluateCandidateScheduleTier(
+            settled, monthDates, roster, year, month, targetNorm, baselineHard, [employee, candidate]
+          );
+          if (evalRes !== null) {
+            registerProposal(
+              candidate, rDates, cDates, rShift, 'WHOLE_BLOCK', evalRes.tier, 1, evalRes.soft, settled,
+              `${rDates.length}d ↔ ${cDates.length}d block + give ${shiftLabel(rS)} on ${sDate.slice(5)}`,
+              [sDate]
+            );
+            return;
+          }
+        } else if (lenDiff === -1 && rS === 'OFF' && cS === requestedShift) {
+          const settled = swapEmployeeShifts(baseSwapped, employee, candidate, [sDate]);
+          const evalRes = evaluateCandidateScheduleTier(
+            settled, monthDates, roster, year, month, targetNorm, baselineHard, [employee, candidate]
+          );
+          if (evalRes !== null) {
+            registerProposal(
+              candidate, rDates, cDates, rShift, 'WHOLE_BLOCK', evalRes.tier, 1, evalRes.soft, settled,
+              `${rDates.length}d ↔ ${cDates.length}d block + take ${shiftLabel(cS)} on ${sDate.slice(5)}`,
+              [sDate]
+            );
+            return;
+          }
+        }
+      }
+    }
+
+    const gainer = lenDiff > 0 ? employee : candidate;
+    const loser = lenDiff > 0 ? candidate : employee;
+
+    const canDropForCoverage = (rows: Record<string, Record<string, string>>, person: string, isoDate: string): boolean => {
+      const s = shiftKey(rows[person]?.[isoDate] ?? 'OFF');
+      if (!isWorkingShift(s) || s === 'MID') return false;
+      let rotM = 0;
+      let totalA = 0;
+      let nCount = 0;
+      for (const emp of roster.employees) {
+        if (emp === person) continue;
+        const es = shiftKey(rows[emp]?.[isoDate] ?? 'OFF');
+        if (es === 'M' && !NON_ROTATING_EMPLOYEES.includes(emp)) rotM++;
+        if (es === 'A') totalA++;
+        if (es === 'N') nCount++;
+      }
+      if (s === 'M') return rotM >= 1;
+      if (s === 'A') return totalA >= 2;
+      if (s === 'N') return nCount >= 2;
+      return false;
+    };
+
+    const coreSwappedSet = new Set<string>([...rDates, ...cDates]);
+    const gainerOuterEdgeSet = new Set<string>();
+    for (const d of coreSwappedSet) {
+      for (const adj of [addDaysIso(d, -1), addDaysIso(d, 1), addDaysIso(d, 2)]) {
+        if (!coreSwappedSet.has(adj)) gainerOuterEdgeSet.add(adj);
+      }
+    }
+    const trimPriority = (d: string) => {
+      if (gainerOuterEdgeSet.has(d)) return 0;
+      if (d === rDates[rDates.length - 1] || d === cDates[cDates.length - 1]) return 1;
+      if (coreSwappedSet.has(d)) return 2;
+      return 3;
+    };
+
+    const trimCandidates: string[] = [];
+    for (const { isoDate } of monthDates) {
+      if (canDropForCoverage(baseSwapped, gainer, isoDate)) {
+        trimCandidates.push(isoDate);
+      }
+    }
+    trimCandidates.sort((a, b) => trimPriority(a) - trimPriority(b));
+    const topTrims = trimCandidates.slice(0, 10);
+
+    const padOptions: Array<{ date: string; shift: 'M' | 'A' }> = [];
+    for (let i = 0; i < monthDates.length; i++) {
+      const isoDate = monthDates[i].isoDate;
+      if (shiftKey(baseSwapped[loser]?.[isoDate] ?? 'OFF') !== 'OFF') continue;
+      // Do not place a working shift within 1 day after Night
+      const p1 = i >= 1 ? shiftKey(baseSwapped[loser]?.[monthDates[i - 1].isoDate] ?? 'OFF') : 'OFF';
+      const p2 = i >= 2 ? shiftKey(baseSwapped[loser]?.[monthDates[i - 2].isoDate] ?? 'OFF') : 'OFF';
+      if (p1 === 'N' || p2 === 'N') continue;
+      const n1 = i + 1 < monthDates.length ? shiftKey(baseSwapped[loser]?.[monthDates[i + 1].isoDate] ?? 'OFF') : 'OFF';
+      if (p1 === 'M' || p1 === 'A') {
+        padOptions.push({ date: isoDate, shift: p1 });
+      } else if (n1 === 'M' || n1 === 'A') {
+        padOptions.push({ date: isoDate, shift: n1 });
+      }
+    }
+
+    const buildCombos = <T,>(arr: T[], k: number): T[][] => {
+      if (k === 1) return arr.map((x) => [x]);
+      const out: T[][] = [];
+      for (let i = 0; i < arr.length; i++) {
+        for (let j = i + 1; j < arr.length; j++) out.push([arr[i], arr[j]]);
+      }
+      return out;
+    };
+
+    const trimCombos = buildCombos(topTrims, absDiff);
+    const padCombos = buildCombos(padOptions.slice(0, 12), absDiff);
+
+    for (const trims of trimCombos) {
+      const afterTrim = cloneRows(baseSwapped);
+      for (const td of trims) afterTrim[gainer][td] = 'OFF';
+      for (const pads of padCombos) {
+        if (pads.length === 2 && Math.abs(monthDates.findIndex((m) => m.isoDate === pads[0].date) - monthDates.findIndex((m) => m.isoDate === pads[1].date)) <= 1) {
+          // Avoid double-extending same spot unless still valid; let validator decide or skip if same date
+          if (pads[0].date === pads[1].date) continue;
+        }
+        const candidateRows = cloneRows(afterTrim);
+        for (const p of pads) candidateRows[loser][p.date] = p.shift;
+        const evalRes = evaluateCandidateScheduleTier(
+          candidateRows, monthDates, roster, year, month, targetNorm, baselineHard, [employee, candidate]
+        );
+        if (evalRes !== null) {
+          const trimLabel = trims.map((d) => d.slice(5)).join(', ');
+          const padLabel = pads.map((p) => `${p.date.slice(5)} (${p.shift})`).join(', ');
+          registerProposal(
+            candidate, rDates, cDates, rShift, 'WHOLE_BLOCK', evalRes.tier, absDiff * 2, evalRes.soft, candidateRows,
+            `${rDates.length}d ↔ ${cDates.length}d block: ${gainer.split(' ')[0]} OFF ${trimLabel}; ${loser.split(' ')[0]} +${padLabel}`,
+            [...trims, ...pads.map((p) => p.date)]
+          );
+          return;
+        }
+      }
+    }
+  };
+
+  // Pass 1: Whole-block swaps (same-date, date-shifted same-length, AND ±1d..2d unequal blocks with settlement)
   for (const rBlock of reqBlocks) {
     for (const candidate of rotatingCandidates) {
       const cBlocks = collectBlocks(candidate, requestedShift);
       for (const cBlock of cBlocks) {
         const lenDiff = cBlock.dates.length - rBlock.dates.length;
-        if (Math.abs(lenDiff) > 1) continue;
+        if (Math.abs(lenDiff) > 2) continue;
 
         const rSet = new Set(rBlock.dates);
         const cSet = new Set(cBlock.dates);
@@ -1114,57 +1265,7 @@ export function findShiftTransformationPreview(
             }
           }
         } else {
-          // ±1 day length difference: settle the 1-day norm debt via a 1-day compensating swap in the month
-          // lenDiff === 1 => employee gained 1 work day, candidate lost 1 => employee gives 1 work day to candidate on a day employee works & candidate is OFF
-          // lenDiff === -1 => employee lost 1 work day, candidate gained 1 => candidate gives 1 requestedShift day (or work day) to employee where employee is OFF
-          for (const { isoDate: sDate } of monthDates) {
-            if (rSet.has(sDate) || cSet.has(sDate)) continue;
-            const rS = shiftKey(swappedRows[employee]?.[sDate] ?? 'OFF');
-            const cS = shiftKey(swappedRows[candidate]?.[sDate] ?? 'OFF');
-            if (lenDiff === 1 && isWorkingShift(rS) && rS !== 'MID' && cS === 'OFF') {
-              const settled = swapEmployeeShifts(swappedRows, employee, candidate, [sDate]);
-              const evalRes = evaluateCandidateScheduleTier(
-                settled, monthDates, roster, year, month, targetNorm, baselineHard, [employee, candidate]
-              );
-              if (evalRes !== null) {
-                registerProposal(
-                  candidate,
-                  rBlock.dates,
-                  cBlock.dates,
-                  rBlock.shift,
-                  'WHOLE_BLOCK',
-                  evalRes.tier,
-                  1,
-                  evalRes.soft,
-                  settled,
-                  `${rBlock.dates.length}d ↔ ${cBlock.dates.length}d block + give ${shiftLabel(rS)} on ${sDate.slice(5)}`,
-                  [sDate]
-                );
-                break;
-              }
-            } else if (lenDiff === -1 && rS === 'OFF' && cS === requestedShift) {
-              const settled = swapEmployeeShifts(swappedRows, employee, candidate, [sDate]);
-              const evalRes = evaluateCandidateScheduleTier(
-                settled, monthDates, roster, year, month, targetNorm, baselineHard, [employee, candidate]
-              );
-              if (evalRes !== null) {
-                registerProposal(
-                  candidate,
-                  rBlock.dates,
-                  cBlock.dates,
-                  rBlock.shift,
-                  'WHOLE_BLOCK',
-                  evalRes.tier,
-                  1,
-                  evalRes.soft,
-                  settled,
-                  `${rBlock.dates.length}d ↔ ${cBlock.dates.length}d block + take ${shiftLabel(cS)} on ${sDate.slice(5)}`,
-                  [sDate]
-                );
-                break;
-              }
-            }
-          }
+          trySettleUnequalBlockSwap(swappedRows, candidate, rBlock.dates, cBlock.dates, rBlock.shift, lenDiff);
         }
       }
     }
@@ -1219,6 +1320,11 @@ export function findShiftTransformationPreview(
   if (proposals.length > 0) {
     const typeRank = (t: CandidateProposal['type']) => (t === 'WHOLE_BLOCK' ? 3 : t === 'PARTIAL_BLOCK' ? 2 : 1);
     const sorted = [...proposals].sort((a, b) => {
+      if (focusIsoDate) {
+        const aFocus = a.requesterDates.includes(focusIsoDate) ? 0 : 1;
+        const bFocus = b.requesterDates.includes(focusIsoDate) ? 0 : 1;
+        if (aFocus !== bFocus) return aFocus - bFocus;
+      }
       const tr = typeRank(b.type) - typeRank(a.type);
       if (tr !== 0) return tr;
       if (a.extraEdits !== b.extraEdits) return a.extraEdits - b.extraEdits;
@@ -2006,7 +2112,7 @@ export function findEnhancedSwapCandidates(
     const month = monthContext?.month ?? (Number(mStr) - 1);
     for (const targetShift of ['M', 'A', 'N']) {
       if (targetShift === requesterBlock.shift) continue;
-      const preview = findShiftTransformationPreview(roster, employee, targetShift, month, year, 0);
+      const preview = findShiftTransformationPreview(roster, employee, targetShift, month, year, 0, isoDate);
       for (const sw of preview.swaps) {
         if (sw.type !== 'WHOLE_BLOCK') continue;
         // Match swaps involving this requesterBlock
