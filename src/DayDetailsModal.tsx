@@ -149,7 +149,9 @@ const SwapCandidateRow = memo(function SwapCandidateRow({
   const isReview = candidate.severity === 'warning';
 
   // Get the most specific, helpful note
-  const note = candidate.partialBlockNote
+  const displayShift = candidate.smartBlockShift ?? candidate.shift;
+  const note = candidate.smartBlockNote
+    || candidate.partialBlockNote
     || candidate.blockDebt?.debtReason
     || (candidate.reasons.length > 0 ? candidate.reasons[0] : null);
 
@@ -157,9 +159,9 @@ const SwapCandidateRow = memo(function SwapCandidateRow({
     <div className={`rounded-xl border border-white/5 bg-zinc-950/50 ring-1 ${ring} transition-colors`}>
       <button onClick={onToggle} className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left" aria-expanded={expanded}>
         <div className="flex min-w-0 items-center gap-2">
-          <span className={`inline-block size-1.5 shrink-0 rounded-full shadow-[0_0_8px_currentColor] ${solidColorFor(candidate.shift)}`}/>
+          <span className={`inline-block size-1.5 shrink-0 rounded-full shadow-[0_0_8px_currentColor] ${solidColorFor(displayShift)}`}/>
           <span className="truncate font-sans text-[13px] text-zinc-200">{candidate.employee}</span>
-          <span className="shrink-0 font-mono text-[9px] uppercase tracking-wider text-zinc-500">{shiftLabel(candidate.shift)}</span>
+          <span className="shrink-0 font-mono text-[9px] uppercase tracking-wider text-zinc-500">{shiftLabel(displayShift)}</span>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           <Icon className={`size-3.5 ${text}`} />
@@ -256,12 +258,13 @@ const SwapFinderSection = memo(function SwapFinderSection({
     const { requester, requesterShift, requesterDate } = requesterMessageParts;
     setSendingEmployee(candidate.employee);
 
+    const effectiveCandShift = candidate.smartBlockShift ?? candidate.shift;
     const message = buildEnhancedSwapRequestMessage(
       requester,
       requesterShift,
       requesterDate,
       candidate.employee,
-      candidate.shift,
+      effectiveCandShift,
       requesterDate,
       candidate,
       {
@@ -269,6 +272,7 @@ const SwapFinderSection = memo(function SwapFinderSection({
         candidateBlock: candidate.candidateBlock,
         overlapDates: candidate.overlapDates,
         blockDebt: candidate.blockDebt,
+        smartBlockNote: candidate.smartBlockNote,
       },
     );
 
@@ -278,7 +282,7 @@ const SwapFinderSection = memo(function SwapFinderSection({
         toEmployee: candidate.employee,
         date: requesterDate,
         requesterShift,
-        candidateShift: candidate.shift,
+        candidateShift: effectiveCandShift,
         message,
       });
 
@@ -302,36 +306,50 @@ const SwapFinderSection = memo(function SwapFinderSection({
     const eligible = candidates.filter((candidate) => candidate.severity !== 'blocked');
 
     const isRequesterOff = requesterShift === 'OFF';
-    const offDay = eligible.filter((candidate) => candidate.shift === 'OFF' || isRequesterOff);
 
     const wholeBlock = eligible.filter((candidate) => {
       if (isRequesterOff || candidate.shift === 'OFF' || !requestedDate || !roster || !requester) return false;
       return isWholeBlockOverlapCandidate(roster, requester, requestedDate, candidate.employee, requestedDate);
     });
 
+    const smartBlock = eligible.filter((candidate) => {
+      if (isRequesterOff) return false;
+      if (wholeBlock.some((c) => c.employee === candidate.employee)) return false;
+      return Boolean(candidate.smartBlockNote);
+    });
+
     const remainingBlock = eligible.filter((candidate) => {
       if (isRequesterOff || candidate.shift === 'OFF' || !requestedDate || !roster || !requester) return false;
       if (wholeBlock.some((c) => c.employee === candidate.employee)) return false;
+      if (smartBlock.some((c) => c.employee === candidate.employee)) return false;
       return isSwapRemainingOfBlockCandidate(roster, requester, requestedDate, candidate.employee, requestedDate);
     });
 
     const partialBlock = eligible.filter((candidate) => {
       if (isRequesterOff || candidate.shift === 'OFF' || !requestedDate || !roster || !requester) return false;
       if (wholeBlock.some((c) => c.employee === candidate.employee)) return false;
+      if (smartBlock.some((c) => c.employee === candidate.employee)) return false;
       if (remainingBlock.some((c) => c.employee === candidate.employee)) return false;
       return isPartialBlockOverlapCandidate(roster, requester, requestedDate, candidate.employee, requestedDate);
     });
 
     const dayOnly = eligible.filter((candidate) => {
-      if (isRequesterOff || candidate.shift === 'OFF') return false;
+      if (isRequesterOff || candidate.shift === 'OFF' || !requestedDate || !roster) return false;
       if (wholeBlock.some((c) => c.employee === candidate.employee)) return false;
+      if (smartBlock.some((c) => c.employee === candidate.employee)) return false;
       if (remainingBlock.some((c) => c.employee === candidate.employee)) return false;
       if (partialBlock.some((c) => c.employee === candidate.employee)) return false;
       return isDayOnlyBoundaryCandidate(roster, candidate.employee, requestedDate);
     });
 
+    const offDay = eligible.filter((candidate) => {
+      if (smartBlock.some((c) => c.employee === candidate.employee)) return false;
+      return candidate.shift === 'OFF' || isRequesterOff;
+    });
+
     return [
       { key: 'whole-block', label: 'Whole Block', items: wholeBlock },
+      { key: 'smart-block', label: 'Shifted / Adjusted Block', items: smartBlock },
       { key: 'remaining-block', label: 'Remaining Block', items: remainingBlock },
       { key: 'partial-block', label: 'Partial Block', items: partialBlock },
       { key: 'day-only', label: 'Single Day', items: dayOnly },

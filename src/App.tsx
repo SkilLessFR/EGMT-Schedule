@@ -97,9 +97,9 @@ function formatSwapDateRange(dateText: string) {
 function formatRequiredSwap(swap: ReturnType<typeof findShiftTransformationPreview>['swaps'][number]) {
   const crossDateParts = swap.isoDate.split(' ↔ ');
   if (crossDateParts.length === 2) {
-    const giveDate = new Date(`${crossDateParts[0]}T00:00:00`).toLocaleDateString('en-US', { month: 'long', day: 'numeric' });
-    const takeDate = new Date(`${crossDateParts[1]}T00:00:00`).toLocaleDateString('en-US', { month: 'long', day: 'numeric' });
-    return `Give your ${shiftLabel(swap.from)} on ${giveDate}; take ${swap.otherEmployee}'s ${shiftLabel(swap.to)} on ${takeDate}.`;
+    const giveRange = formatSwapDateRange(crossDateParts[0]);
+    const takeRange = formatSwapDateRange(crossDateParts[1]);
+    return `Give your ${shiftLabel(swap.from)} (${giveRange}); take ${swap.otherEmployee}'s ${shiftLabel(swap.to)} (${takeRange}).`;
   }
   return `Take ${swap.otherEmployee}'s ${shiftLabel(swap.to)} on ${formatSwapDateRange(swap.isoDate)}.`;
 }
@@ -1470,7 +1470,13 @@ export default function App() {
                                     ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
                                     : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
                                 }`}>
-                                  {swap.type === 'WHOLE_BLOCK' ? 'Full Block' : 'Partial Block'}
+                                  {swap.type === 'WHOLE_BLOCK'
+                                    ? swap.adjustmentNote?.startsWith('Shifted')
+                                      ? 'Shifted Block'
+                                      : 'Full Block'
+                                    : swap.type === 'PARTIAL_BLOCK'
+                                      ? 'Partial Block'
+                                      : 'Single Day'}
                                 </span>
                               </div>
 
@@ -1518,12 +1524,9 @@ export default function App() {
                           {monthDays(currentMonth, currentYear).map((day, idx) => {
                             const dayIso = iso(day);
                             const finalShift = shiftKey(solverResult.finalRoster[selectedEmployee]?.[dayIso] ?? 'OFF');
-                            const sourceSwap = solverResult.swaps.find((swap) => {
-                              const dateParts = swap.isoDate.split(' ↔ ');
-                              const requesterDates = dateParts.length === 2 ? [dateParts[0]] : swap.isoDate.split(', ');
-                              return requesterDates.includes(dayIso) || (dateParts.length === 2 && dateParts[1] === dayIso);
-                            });
+                            const origShift = shiftKey(roster?.rows[selectedEmployee]?.[dayIso] ?? 'OFF');
                             const isCurrentMonth = day.getMonth() === currentMonth;
+                            const sourceSwap = isCurrentMonth && finalShift !== origShift;
                             const isOff = finalShift === 'OFF';
                             const colors = colorFor(finalShift);
                             const isRightColumn = (idx + 1) % 7 === 0;
