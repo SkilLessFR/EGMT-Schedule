@@ -1478,10 +1478,15 @@ export default function App() {
                                 {formatRequiredSwap(swap)}
                               </p>
 
-                              <div className="mt-2 flex items-center gap-2 text-[11px] font-mono">
+                              <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] font-mono">
                                 <span className="rounded bg-blue-500/10 px-2 py-0.5 text-blue-600 dark:text-blue-400 font-bold">
                                   {shiftLabel(swap.from)} → {shiftLabel(swap.to)}
                                 </span>
+                                {swap.adjustmentNote && (
+                                  <span className="rounded bg-amber-500/10 px-2 py-0.5 text-amber-600 dark:text-amber-400 font-sans text-[10px]">
+                                    {swap.adjustmentNote}
+                                  </span>
+                                )}
                               </div>
                             </div>
                           ))}

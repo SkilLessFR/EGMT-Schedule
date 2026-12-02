@@ -1,5 +1,10 @@
 // scheduleUtils.ts
 import type { RosterData, ShiftColor, ShiftEvent } from './types';
+import type { ComplianceTier } from './scheduleTypes';
+import { NON_ROTATING_EMPLOYEES } from './schedule/constants';
+import { buildMonthDateColumns, countLegalWorkingDaysInMonth } from './schedule/dateUtils';
+import { swapEmployeeShifts } from './schedule/historical';
+import { validateScheduleCompliance } from './schedule/validator';
 
 // ---------------------------------------------------------------------------
 // Shift colors & labels — shared by the calendar grid and the day details modal
@@ -306,18 +311,6 @@ function addDaysIso(isoDate: string, delta: number): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
-function isSameMonth(isoDate: string, month: number, year: number) {
-  const date = new Date(`${isoDate}T00:00:00`);
-  return date.getMonth() === month && date.getFullYear() === year;
-}
-
-function isBlockBoundary(roster: RosterData, employee: string, isoDate: string): boolean {
-  const shift = shiftKey(roster.rows[employee]?.[isoDate] ?? 'OFF');
-  if (!isWorkingShift(shift)) return false;
-  const block = detectShiftBlock(roster, employee, isoDate);
-  return block.shift === shift && (block.startDate === isoDate || block.endDate === isoDate);
-}
-
 /**
  * Whole block trade: both colleagues' shift blocks have the exact same date span
  * and differing shift types.
@@ -475,125 +468,6 @@ function minAdjacentRestHours(roster: RosterData, employee: string, isoDate: str
   if (nextInterval) gaps.push((nextInterval.start.getTime() - newInterval.end.getTime()) / 3_600_000);
 
   return gaps.length ? Math.min(...gaps) : Infinity;
-}
-
-// Month-state balancing is a final-schedule constraint for the solver. It must
-// not be enforced at pairwise swap level, otherwise any valid whole-block trade
-// is rejected before the optimizer even gets a chance to evaluate the final month.
-function countRegularOffDaysForEmployee(
-  rows: Record<string, Record<string, string>>,
-  employee: string,
-  monthDates: { isoDate: string }[],
-): number {
-  let count = 0;
-  for (const { isoDate } of monthDates) {
-    const rawShift = (rows[employee]?.[isoDate] ?? 'OFF').trim().toUpperCase();
-    const normalized = shiftKey(rawShift);
-    if (normalized === 'OFF') count += 1;
-  }
-  return count;
-}
-
-function isMonthStateOffDayBalanced(
-  rows: Record<string, Record<string, string>>,
-  employee: string,
-  monthDates: { isoDate: string }[],
-  baselineRows?: Record<string, Record<string, string>>,
-): boolean {
-  if (monthDates.length === 0) return true;
-  if (baselineRows) {
-    return (
-      countRegularOffDaysForEmployee(rows, employee, monthDates) ===
-      countRegularOffDaysForEmployee(baselineRows, employee, monthDates)
-    );
-  }
-  let legalNorm = 0;
-  let leaveCount = 0;
-  for (const { isoDate } of monthDates) {
-    const [y, m, d] = isoDate.split('-').map(Number);
-    const dow = new Date(y, m - 1, d).getDay();
-    if (dow !== 0 && dow !== 6 && !ROMANIAN_HOLIDAYS.has(isoDate)) {
-      legalNorm += 1;
-    }
-    const s = shiftKey(rows[employee]?.[isoDate] ?? 'OFF');
-    if (s === 'H8' || s === 'ABS') leaveCount += 1;
-  }
-  const expectedWork = Math.max(0, legalNorm - leaveCount);
-  const expectedOff = Math.max(0, monthDates.length - expectedWork - leaveCount);
-  return countRegularOffDaysForEmployee(rows, employee, monthDates) === expectedOff;
-}
-
-function getBaselineMaxStreak(roster: RosterData, employee: string, monthDates: { isoDate: string }[]): number {
-  const monthDateSet = new Set(monthDates.map((m) => m.isoDate));
-  let streak = 0;
-  let maxStreak = 0;
-  let streakTouchesMonth = false;
-
-  for (const { isoDate } of roster.dateColumns) {
-    const shift = shiftKey(roster.rows[employee]?.[isoDate] ?? 'OFF');
-    if (isWorkingShift(shift)) {
-      streak += 1;
-      if (monthDateSet.has(isoDate)) streakTouchesMonth = true;
-      if (streakTouchesMonth) {
-        maxStreak = Math.max(maxStreak, streak);
-      }
-    } else {
-      streak = 0;
-      streakTouchesMonth = false;
-    }
-  }
-
-  return maxStreak;
-}
-
-function isMonthStateLegallyBalanced(
-  roster: RosterData,
-  rows: Record<string, Record<string, string>>,
-  monthDates: { isoDate: string }[],
-  employees: string[] = roster.employees,
-  options: { requireOffDayBalance?: boolean; allowNightToDay?: boolean } = {},
-): boolean {
-  if (!employees.length) return false;
-
-  const monthDateSet = new Set(monthDates.map((m) => m.isoDate));
-
-  for (const employee of employees) {
-    if (options.requireOffDayBalance && !isMonthStateOffDayBalanced(rows, employee, monthDates, roster.rows)) return false;
-
-    let streak = 0;
-    let maxStreak = 0;
-    let streakTouchesMonth = false;
-    for (const { isoDate } of roster.dateColumns) {
-      const shift = shiftKey(rows[employee]?.[isoDate] ?? 'OFF');
-      if (isWorkingShift(shift)) {
-        streak += 1;
-        if (monthDateSet.has(isoDate)) streakTouchesMonth = true;
-        if (streakTouchesMonth) {
-          maxStreak = Math.max(maxStreak, streak);
-        }
-      } else {
-        streak = 0;
-        streakTouchesMonth = false;
-      }
-    }
-    if (maxStreak > 5) {
-      const baselineMax = getBaselineMaxStreak(roster, employee, monthDates);
-      if (maxStreak > baselineMax || baselineMax <= 5) {
-        return false;
-      }
-    }
-
-    for (let index = 0; index < roster.dateColumns.length - 1; index += 1) {
-      const a = roster.dateColumns[index].isoDate;
-      const b = roster.dateColumns[index + 1].isoDate;
-      if (!monthDateSet.has(a) && !monthDateSet.has(b)) continue;
-      const currentShift = shiftKey(rows[employee]?.[a] ?? 'OFF');
-      const nextShift = shiftKey(rows[employee]?.[b] ?? 'OFF');
-      if (!options.allowNightToDay && currentShift === 'N' && (nextShift === 'M' || nextShift === 'A' || nextShift === 'MID')) return false;
-    }
-  }
-
-  return true;
 }
 
 function wouldCreateConsecutiveShiftForSwap(
@@ -858,6 +732,9 @@ export type ShiftTransformationSwap = {
   to: string;
   type?: 'WHOLE_BLOCK' | 'PARTIAL_BLOCK' | 'DAY_ONLY';
   status?: 'good' | 'review';
+  tier?: ComplianceTier;
+  extraEdits?: number;
+  adjustmentNote?: string;
 };
 
 export type ShiftTransformationResult = {
@@ -869,104 +746,53 @@ export type ShiftTransformationResult = {
   firstAttempt?: string;
 };
 
-type TransformationMove = {
-  employee: string;
-  otherEmployee: string;
-  dates: string[];
-  employeeAfter: Record<string, string>;
-  otherAfter: Record<string, string>;
-  type: 'WHOLE_BLOCK' | 'PARTIAL_BLOCK' | 'DAY_ONLY';
-  label: string;
-};
-
-export function buildTransformationMoves(
-  roster: RosterData,
+function countValidationHardIssues(
   rows: Record<string, Record<string, string>>,
-  employee: string,
-  targetShift: string,
-): TransformationMove[] {
-  const requestedShift = shiftKey(targetShift);
-  if (requestedShift === 'MID') return [];
-  const unresolvedDates = roster.dateColumns
-    .map((entry) => entry.isoDate)
-    .filter((isoDate) => {
-      const shift = shiftKey(rows[employee]?.[isoDate] ?? 'OFF');
-      return shift !== requestedShift && shift !== 'MID' && shift !== 'H8' && shift !== 'ABS';
-    });
-
-  const moves: TransformationMove[] = [];
-
-  for (const isoDate of unresolvedDates) {
-    const employeeBlock = detectShiftBlock(roster, employee, isoDate, rows);
-    const employeeDates = new Set(blockDateRange(employeeBlock));
-
-    for (const candidate of roster.employees) {
-      if (candidate === employee) continue;
-
-      for (const candidateDate of roster.dateColumns.map((entry) => entry.isoDate)) {
-        const candidateShift = shiftKey(rows[candidate]?.[candidateDate] ?? 'OFF');
-        if (candidateShift !== requestedShift || candidateShift === 'MID') continue;
-
-        const candidateBlock = detectShiftBlock(roster, candidate, candidateDate, rows);
-        const candidateDates = new Set(blockDateRange(candidateBlock));
-        const overlapDates = [...employeeDates].filter((date) => candidateDates.has(date));
-
-        const tradeDates = overlapDates.length > 0
-          ? Array.from(new Set([...employeeDates, ...candidateDates]))
-          : [isoDate, candidateDate];
-
-        const currentRoster = { ...roster, rows };
-        const compatibility = evaluateShiftSwapCompatibility(
-          currentRoster,
-          employee,
-          isoDate,
-          candidate,
-          candidateDate,
-        );
-
-        if (!compatibility.compatible) continue;
-
-        const employeeAfter: Record<string, string> = {};
-        const otherAfter: Record<string, string> = {};
-        for (const tradeDate of tradeDates) {
-          employeeAfter[tradeDate] = shiftKey(rows[candidate]?.[tradeDate] ?? 'OFF');
-          otherAfter[tradeDate] = shiftKey(rows[employee]?.[tradeDate] ?? 'OFF');
-        }
-
-        const type = overlapDates.length > 0
-          ? (employeeDates.size === candidateDates.size && overlapDates.length === employeeDates.size ? 'WHOLE_BLOCK' : 'PARTIAL_BLOCK')
-          : 'DAY_ONLY';
-
-        moves.push({
-          employee,
-          otherEmployee: candidate,
-          dates: tradeDates,
-          employeeAfter,
-          otherAfter,
-          type,
-          label: `${employee} ${isoDate} ↔ ${candidate} ${candidateDate} (${type})`,
-        });
-      }
-    }
-  }
-
-  return moves.sort((a, b) => b.dates.length - a.dates.length);
+  monthDates: { index: number; date: Date; isoDate: string }[],
+  roster: RosterData,
+  year: number,
+  month: number,
+  targetNorm: number,
+  tier: ComplianceTier
+): { hard: number; cycleBreaks: number } {
+  const rep = validateScheduleCompliance(rows, monthDates, roster, year, month, targetNorm, [], {
+    tier,
+    relaxations: [],
+  });
+  // H4 part 1 (mixed shifts inside a single contiguous block) is strictly hard;
+  // H4 part 2 ("Shift sequence violation": A->M->N->A across rest-separated blocks) is
+  // naturally altered by cross-shift swaps, so track it separately as a soft ranking cost.
+  const cycleBreaks = rep.warnings.filter((w) => w.startsWith('Shift sequence violation')).length;
+  const inBlockMixed = Math.max(0, rep.mixedBlockViolationCount - cycleBreaks);
+  const hard =
+    rep.streakViolationCount +
+    rep.nightRestViolationCount +
+    rep.excessiveRestViolationCount +
+    inBlockMixed +
+    rep.workDaysMismatchCount +
+    (rep.fixedStaffViolationCount ?? 0) +
+    rep.understaffedDaysCount +
+    rep.nightOverstaffedDaysCount;
+  return { hard, cycleBreaks };
 }
 
-export function applyTransformationMove(
+function evaluateCandidateScheduleTier(
   rows: Record<string, Record<string, string>>,
-  move: TransformationMove,
-): Record<string, Record<string, string>> {
-  const nextRows = Object.fromEntries(
-    Object.entries(rows).map(([person, dayMap]) => [person, { ...dayMap }]),
-  ) as Record<string, Record<string, string>>;
-
-  for (const date of move.dates) {
-    nextRows[move.employee][date] = move.otherAfter[date] ?? 'OFF';
-    nextRows[move.otherEmployee][date] = move.employeeAfter[date] ?? 'OFF';
+  monthDates: { index: number; date: Date; isoDate: string }[],
+  roster: RosterData,
+  year: number,
+  month: number,
+  targetNorm: number,
+  baselineHard: number[]
+): { tier: ComplianceTier; cycleBreaks: number } | null {
+  for (let i = 0; i < 3; i++) {
+    const tier = i as ComplianceTier;
+    const { hard, cycleBreaks } = countValidationHardIssues(rows, monthDates, roster, year, month, targetNorm, tier);
+    if (hard <= baselineHard[i]) {
+      return { tier, cycleBreaks };
+    }
   }
-
-  return nextRows;
+  return null;
 }
 
 export function findShiftTransformationPreview(
@@ -984,223 +810,378 @@ export function findShiftTransformationPreview(
       targetShift: requestedShift,
       swaps: [],
       finalRoster: roster.rows,
-      summary: requestedShift === 'MID' 
+      summary: requestedShift === 'MID'
         ? 'MID shifts cannot swap with anyone.'
         : 'Cannot convert entire schedule to OFF shifts.',
     };
   }
 
-  const monthDates = roster.dateColumns.filter((entry) => {
-    const date = new Date(`${entry.isoDate}T00:00:00`);
-    return date.getMonth() === month && date.getFullYear() === year;
-  });
+  const monthDates = buildMonthDateColumns(year, month);
+  const monthIsoSet = new Set(monthDates.map((d) => d.isoDate));
+  const targetNorm = countLegalWorkingDaysInMonth(month, year);
 
   const cloneRows = (rows: Record<string, Record<string, string>>) => Object.fromEntries(
     roster.employees.map((person) => [person, { ...(rows[person] ?? {}) }]),
   ) as Record<string, Record<string, string>>;
 
   const currentRows = cloneRows(roster.rows);
-  const seen = new Set<string>();
-  const suggested: Array<ShiftTransformationSwap & { type: 'WHOLE_BLOCK' | 'PARTIAL_BLOCK' | 'DAY_ONLY'; status: 'good' | 'review' | 'blocked' }> = [];
-
-  for (const isoDate of monthDates.map(({ isoDate }) => isoDate)) {
-    const currentShift = shiftKey(currentRows[employee]?.[isoDate] ?? 'OFF');
-    if (currentShift === requestedShift || !isWorkingShift(currentShift) || currentShift === 'MID') continue;
-
-    for (const candidate of roster.employees) {
-      if (candidate === employee) continue;
-
-      for (const candidateDate of monthDates.map(({ isoDate }) => isoDate)) {
-        const candidateShift = shiftKey(currentRows[candidate]?.[candidateDate] ?? 'OFF');
-        if (candidateShift !== requestedShift || candidateShift === 'MID') continue;
-
-        const currentRoster = { ...roster, rows: currentRows };
-        const requesterBlock = detectShiftBlock(currentRoster, employee, isoDate, currentRows);
-        const candidateBlock = detectShiftBlock(currentRoster, candidate, candidateDate, currentRows);
-        const requesterDates = blockDateRange(requesterBlock);
-        const candidateDates = new Set(blockDateRange(candidateBlock));
-        const overlapDates = requesterDates.filter((date) => candidateDates.has(date));
-        if (overlapDates.length === 0 && candidateDate !== isoDate) continue;
-        const candidateHasRequestedShiftOnDate = candidateShift === requestedShift;
-        const sameDateRange = requesterBlock.startDate === candidateBlock.startDate
-          && requesterBlock.endDate === candidateBlock.endDate;
-        const structureType: 'WHOLE_BLOCK' | 'PARTIAL_BLOCK' | 'DAY_ONLY' = sameDateRange
-          ? 'WHOLE_BLOCK'
-          : overlapDates.length > 1
-            ? 'PARTIAL_BLOCK'
-            : candidateDate === isoDate
-              ? (overlapDates.length === 1 && (requesterDates.length > 1 || candidateDates.size > 1) ? 'PARTIAL_BLOCK' : 'DAY_ONLY')
-              : overlapDates.length > 0
-                ? 'PARTIAL_BLOCK'
-                : candidateHasRequestedShiftOnDate
-                  ? 'PARTIAL_BLOCK'
-                  : 'DAY_ONLY';
-        const normalizedType: 'WHOLE_BLOCK' | 'PARTIAL_BLOCK' | 'DAY_ONLY' = structureType;
-
-        const operationDates = normalizedType === 'DAY_ONLY'
-          ? [isoDate]
-          : overlapDates.length > 0
-            ? overlapDates
-            : requesterDates;
-        const sourceDates = normalizedType === 'DAY_ONLY' ? [candidateDate] : operationDates;
-        const sourceShifts = sourceDates.map((sourceDate) => shiftKey(currentRows[candidate]?.[sourceDate] ?? 'OFF'));
-        if (sourceShifts.some((sourceShift) => sourceShift !== requestedShift || !isWorkingShift(sourceShift) || sourceShift === 'MID')) continue;
-        const requesterShifts = operationDates.map((opDate) => shiftKey(currentRows[employee]?.[opDate] ?? 'OFF'));
-        if (requesterShifts.some((s) => s === 'MID' || s === 'H8' || s === 'ABS')) continue;
-        const operationRows = cloneRows(currentRows);
-        if (normalizedType === 'DAY_ONLY' && isoDate !== candidateDate) {
-          operationRows[employee][isoDate] = shiftKey(currentRows[candidate]?.[candidateDate] ?? 'OFF');
-          operationRows[candidate][candidateDate] = shiftKey(currentRows[employee]?.[isoDate] ?? 'OFF');
-        } else {
-          for (const operationDate of operationDates) {
-            operationRows[employee][operationDate] = shiftKey(currentRows[candidate]?.[operationDate] ?? 'OFF');
-            operationRows[candidate][operationDate] = shiftKey(currentRows[employee]?.[operationDate] ?? 'OFF');
-          }
-        }
-        const partialNightStartsAtBlockStart = normalizedType === 'PARTIAL_BLOCK'
-          && candidateShift === 'N'
-          && operationDates[0] === candidateBlock.startDate;
-        const operationIsLegal = isMonthStateLegallyBalanced(
-          roster,
-          operationRows,
-          monthDates,
-          [employee, candidate],
-          { requireOffDayBalance: false, allowNightToDay: partialNightStartsAtBlockStart },
-        );
-        if (!operationIsLegal) continue;
-        if (normalizedType === 'DAY_ONLY') {
-          const requesterDayShift = shiftKey(currentRows[employee]?.[isoDate] ?? 'OFF');
-          const candidateDayShift = shiftKey(currentRows[candidate]?.[candidateDate] ?? 'OFF');
-          if (requesterDayShift === 'MID' || candidateDayShift === 'MID'
-            || requesterDayShift === 'H8' || candidateDayShift === 'H8'
-            || requesterDayShift === 'ABS' || candidateDayShift === 'ABS'
-            || (requesterDayShift === 'OFF' && candidateDayShift === 'OFF')
-            || requesterDayShift === candidateDayShift) continue;
-        }
-        const status: 'good' | 'review' = normalizedType === 'WHOLE_BLOCK'
-          ? 'good'
-          : 'review';
-        const key = `${employee}|${candidate}|${normalizedType}|${operationDates.join(',')}|${candidateDate}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-
-        suggested.push({
-          employee,
-          otherEmployee: candidate,
-          isoDate: normalizedType === 'DAY_ONLY' && isoDate !== candidateDate
-            ? `${isoDate} ↔ ${candidateDate}`
-            : operationDates.join(', '),
-          candidateIsoDate: candidateDate,
-          from: currentShift,
-          to: requestedShift,
-          type: normalizedType,
-          status,
-        });
-      }
-    }
-  }
-
-  if (suggested.length > 0) {
-    const operationDatesForSuggestion = (suggestion: ShiftTransformationSwap): string[] => {
-      const crossDateParts = suggestion.isoDate.split(' ↔ ');
-      return crossDateParts.length === 2 ? [crossDateParts[0]] : suggestion.isoDate.split(', ');
-    };
-    const candidateDatesForSuggestion = (suggestion: ShiftTransformationSwap): string[] => {
-      const requesterDates = operationDatesForSuggestion(suggestion);
-      if (requesterDates.length === 1 && suggestion.candidateIsoDate) return [suggestion.candidateIsoDate];
-      return requesterDates;
-    };
-    const qualityRank = (suggestion: ShiftTransformationSwap) => suggestion.type === 'WHOLE_BLOCK'
-      ? 3
-      : suggestion.type === 'PARTIAL_BLOCK'
-        ? 2
-        : 1;
-    const reservedDates = new Set<string>();
-    const reservedTargetDates = new Set(
-      monthDates
-        .map(({ isoDate }) => isoDate)
-        .filter((date) => shiftKey(currentRows[employee]?.[date] ?? 'OFF') === requestedShift),
-    );
-    let cumulativeRows = cloneRows(currentRows);
-
-    const selectedSuggestions = [...suggested]
-      .sort((a, b) => {
-        const qualityDifference = qualityRank(b) - qualityRank(a);
-        if (qualityDifference !== 0) return qualityDifference;
-        const aLength = operationDatesForSuggestion(a).length;
-        const bLength = operationDatesForSuggestion(b).length;
-        if (aLength !== bLength) return bLength - aLength;
-        const employeeDifference = a.otherEmployee.localeCompare(b.otherEmployee);
-        return simulationVariant % 2 === 0 ? employeeDifference : -employeeDifference;
-      })
-      .filter((suggestion) => {
-        const requesterDates = operationDatesForSuggestion(suggestion);
-        const candidateDates = candidateDatesForSuggestion(suggestion);
-        if (requesterDates.some((date) => reservedTargetDates.has(date))) return false;
-        if (candidateDates.some((date) => reservedTargetDates.has(date))) return false;
-        const requesterKeys = requesterDates.map((date) => `${employee}|${date}`);
-        const candidateKeys = candidateDates.map((date) => `${suggestion.otherEmployee}|${date}`);
-        const operationKeys = [...requesterKeys, ...candidateKeys];
-        if (operationKeys.some((key) => reservedDates.has(key))) return false;
-
-        const testRows = cloneRows(cumulativeRows);
-        const crossDateParts = suggestion.isoDate.split(' ↔ ');
-        const previewDates = crossDateParts.length === 2 ? [crossDateParts[0]] : suggestion.isoDate.split(', ');
-        for (const date of previewDates) {
-          const reqShift = shiftKey(testRows[employee]?.[date] ?? 'OFF');
-          const candDate = crossDateParts.length === 2 ? crossDateParts[1] : date;
-          const candShift = shiftKey(testRows[suggestion.otherEmployee]?.[candDate] ?? 'OFF');
-          testRows[employee][date] = candShift;
-          testRows[suggestion.otherEmployee][candDate] = reqShift;
-        }
-
-        const isLegal = isMonthStateLegallyBalanced(
-          roster,
-          testRows,
-          monthDates,
-          [employee, suggestion.otherEmployee],
-          { requireOffDayBalance: false, allowNightToDay: suggestion.type === 'PARTIAL_BLOCK' && suggestion.to === 'N' },
-        );
-        if (!isLegal) return false;
-
-        cumulativeRows = testRows;
-        operationKeys.forEach((key) => reservedDates.add(key));
-        requesterDates.forEach((date) => reservedTargetDates.add(date));
-        return true;
-      });
-    const bestSuggestion = selectedSuggestions[0];
-    if (!bestSuggestion) {
-      return {
-        possible: false,
-        targetShift: requestedShift,
-        swaps: [],
-        finalRoster: currentRows,
-        summary: `No non-overlapping eligible ${shiftLabel(requestedShift)} swap was found for ${employee}.`,
-      };
-    }
-    const previewRows = cumulativeRows;
-    const selectedWholeBlockGood = selectedSuggestions.filter(({ type }) => type === 'WHOLE_BLOCK').length;
-    const selectedPartialBlockReview = selectedSuggestions.filter(({ type }) => type === 'PARTIAL_BLOCK').length;
-
-    return {
-      possible: true,
-      targetShift: requestedShift,
-      swaps: selectedSuggestions.map(({ employee, otherEmployee, isoDate, candidateIsoDate, from, to, type, status }) => ({ employee, otherEmployee, isoDate, candidateIsoDate, from, to, type, status })),
-      finalRoster: previewRows,
-      summary: `Found ${selectedSuggestions.length} non-overlapping eligible ${shiftLabel(requestedShift)} swap${selectedSuggestions.length === 1 ? '' : 's'} for ${employee}: ${selectedWholeBlockGood} whole-block good, ${selectedPartialBlockReview} partial-block under review. Other candidates were blocked by the normal swap rules.`,
-      firstAttempt: `${bestSuggestion.isoDate} with ${bestSuggestion.otherEmployee} (${bestSuggestion.type})`,
-    };
-  }
-
-  if (!monthDates.length) {
-    const emptyState = cloneRows(roster.rows);
+  if (!monthDates.length || NON_ROTATING_EMPLOYEES.includes(employee)) {
     return {
       possible: false,
       targetShift: requestedShift,
       swaps: [],
-      finalRoster: emptyState,
-      summary: `No dates were available for ${month + 1}/${year}.`,
+      finalRoster: currentRows,
+      summary: NON_ROTATING_EMPLOYEES.includes(employee)
+        ? `${employee} is fixed staff and cannot swap rotating shifts.`
+        : `No dates were available for ${month + 1}/${year}.`,
     };
+  }
+
+  const baselineHard = ([0, 1, 2] as ComplianceTier[]).map((t) =>
+    countValidationHardIssues(currentRows, monthDates, roster, year, month, targetNorm, t).hard
+  );
+
+  type CandidateProposal = ShiftTransformationSwap & {
+    type: 'WHOLE_BLOCK' | 'PARTIAL_BLOCK' | 'DAY_ONLY';
+    status: 'good' | 'review';
+    tier: ComplianceTier;
+    extraEdits: number;
+    cycleBreaks: number;
+    requesterDates: string[];
+    candidateDates: string[];
+    resultingRows: Record<string, Record<string, string>>;
+  };
+
+  // Collect all contiguous working blocks for an employee inside the target month
+  const collectBlocks = (person: string, filterShift?: string): Array<{ shift: string; dates: string[] }> => {
+    const blocks: Array<{ shift: string; dates: string[] }> = [];
+    let curShift: string | null = null;
+    let curDates: string[] = [];
+    for (const { isoDate } of monthDates) {
+      const s = shiftKey(currentRows[person]?.[isoDate] ?? 'OFF');
+      const valid = isWorkingShift(s) && s !== 'MID' && (!filterShift || s === filterShift);
+      if (valid && s === curShift) {
+        curDates.push(isoDate);
+      } else {
+        if (curShift && curDates.length > 0) blocks.push({ shift: curShift, dates: curDates });
+        curShift = valid ? s : null;
+        curDates = valid ? [isoDate] : [];
+      }
+    }
+    if (curShift && curDates.length > 0) blocks.push({ shift: curShift, dates: curDates });
+    return blocks;
+  };
+
+  const reqBlocks = collectBlocks(employee).filter((b) => b.shift !== requestedShift);
+  const rotatingCandidates = roster.employees.filter(
+    (person) => person !== employee && !NON_ROTATING_EMPLOYEES.includes(person)
+  );
+
+  const proposals: CandidateProposal[] = [];
+  const seen = new Set<string>();
+
+  const registerProposal = (
+    otherEmployee: string,
+    reqDates: string[],
+    candDates: string[],
+    fromShift: string,
+    type: 'WHOLE_BLOCK' | 'PARTIAL_BLOCK' | 'DAY_ONLY',
+    tier: ComplianceTier,
+    extraEdits: number,
+    cycleBreaks: number,
+    resultingRows: Record<string, Record<string, string>>,
+    adjustmentNote?: string
+  ) => {
+    const sameDates = reqDates.length === candDates.length && reqDates.every((d, i) => d === candDates[i]);
+    const isoLabel = sameDates
+      ? reqDates.join(', ')
+      : reqDates.length === 1 && candDates.length === 1
+        ? `${reqDates[0]} ↔ ${candDates[0]}`
+        : `${reqDates[0]}..${reqDates[reqDates.length - 1]} ↔ ${candDates[0]}..${candDates[candDates.length - 1]}`;
+    const key = `${otherEmployee}|${type}|${reqDates.join(',')}|${candDates.join(',')}|${extraEdits}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+
+    proposals.push({
+      employee,
+      otherEmployee,
+      isoDate: isoLabel,
+      candidateIsoDate: candDates.length === 1 ? candDates[0] : undefined,
+      from: fromShift,
+      to: requestedShift,
+      type,
+      status: type === 'WHOLE_BLOCK' && tier === 0 && extraEdits === 0 ? 'good' : 'review',
+      tier,
+      extraEdits,
+      cycleBreaks,
+      adjustmentNote,
+      requesterDates: reqDates,
+      candidateDates: candDates,
+      resultingRows,
+    });
+  };
+
+  // Try sliding 1 adjacent boundary day when a whole-block swap fails only at a block edge
+  const tryMinimalBoundaryRepair = (
+    baseSwapped: Record<string, Record<string, string>>,
+    otherEmployee: string,
+    touchedDates: Set<string>
+  ): { rows: Record<string, Record<string, string>>; tier: ComplianceTier; cycleBreaks: number; extraEdits: number; note: string } | null => {
+    const boundaryDates = new Set<string>();
+    for (const d of touchedDates) {
+      const prev = addDaysIso(d, -1);
+      const next = addDaysIso(d, 1);
+      if (monthIsoSet.has(prev)) boundaryDates.add(prev);
+      if (monthIsoSet.has(next)) boundaryDates.add(next);
+    }
+
+    // Try 1-day same-day swap with otherEmployee or sliding 1 OFF<->work day between boundary dates
+    const boundaryList = Array.from(boundaryDates).sort();
+    for (const bDate of boundaryList) {
+      const rShift = shiftKey(baseSwapped[employee]?.[bDate] ?? 'OFF');
+      const cShift = shiftKey(baseSwapped[otherEmployee]?.[bDate] ?? 'OFF');
+      if (rShift === cShift) continue;
+      if (rShift === 'MID' || cShift === 'MID' || rShift === 'H8' || cShift === 'H8' || rShift === 'ABS' || cShift === 'ABS') continue;
+      const repaired = swapEmployeeShifts(baseSwapped, employee, otherEmployee, [bDate]);
+      const evalRes = evaluateCandidateScheduleTier(repaired, monthDates, roster, year, month, targetNorm, baselineHard);
+      if (evalRes !== null) {
+        return {
+          rows: repaired,
+          tier: evalRes.tier,
+          cycleBreaks: evalRes.cycleBreaks,
+          extraEdits: 1,
+          note: `Includes 1-day boundary swap on ${bDate} (${shiftLabel(rShift)} ↔ ${shiftLabel(cShift)})`,
+        };
+      }
+    }
+
+    // Try sliding 1 day on either employee or candidate onto an adjacent OFF day (preserving coverage via reverse swap on another colleague)
+    for (const bDate of boundaryList) {
+      for (const adjDate of [addDaysIso(bDate, -1), addDaysIso(bDate, 1)]) {
+        if (!monthIsoSet.has(adjDate) || bDate === adjDate) continue;
+        for (const person of [employee, otherEmployee]) {
+          const sA = shiftKey(baseSwapped[person]?.[bDate] ?? 'OFF');
+          const sB = shiftKey(baseSwapped[person]?.[adjDate] ?? 'OFF');
+          if (!isWorkingShift(sA) || sB !== 'OFF') continue;
+          // Find another rotating employee who has OFF on bDate and sA on adjDate so daily coverage is preserved
+          for (const helper of rotatingCandidates) {
+            if (helper === person) continue;
+            const hA = shiftKey(baseSwapped[helper]?.[bDate] ?? 'OFF');
+            const hB = shiftKey(baseSwapped[helper]?.[adjDate] ?? 'OFF');
+            if (hA !== 'OFF' || hB !== sA) continue;
+            const repaired = cloneRows(baseSwapped);
+            repaired[person][bDate] = 'OFF';
+            repaired[person][adjDate] = sA;
+            repaired[helper][bDate] = sA;
+            repaired[helper][adjDate] = 'OFF';
+            const evalRes = evaluateCandidateScheduleTier(repaired, monthDates, roster, year, month, targetNorm, baselineHard);
+            if (evalRes !== null) {
+              return {
+                rows: repaired,
+                tier: evalRes.tier,
+                cycleBreaks: evalRes.cycleBreaks,
+                extraEdits: 2,
+                note: `Shifts 1 ${shiftLabel(sA)} day (${bDate} → ${adjDate}) with ${helper}`,
+              };
+            }
+          }
+        }
+      }
+    }
+    return null;
+  };
+
+  // Pass 1: Whole-block swaps (same-date AND date-shifted same-length blocks) + minimal boundary repair
+  for (const rBlock of reqBlocks) {
+    for (const candidate of rotatingCandidates) {
+      const cBlocks = collectBlocks(candidate, requestedShift);
+      for (const cBlock of cBlocks) {
+        if (rBlock.dates.length !== cBlock.dates.length) continue;
+
+        const rSet = new Set(rBlock.dates);
+        const cSet = new Set(cBlock.dates);
+        const unionDates = Array.from(new Set([...rBlock.dates, ...cBlock.dates])).sort();
+
+        // For non-overlapping days, the receiver must currently be OFF (not H8/ABS/another shift)
+        let validDisjoint = true;
+        for (const d of unionDates) {
+          const rCur = shiftKey(currentRows[employee]?.[d] ?? 'OFF');
+          const cCur = shiftKey(currentRows[candidate]?.[d] ?? 'OFF');
+          if (rCur === 'MID' || cCur === 'MID' || rCur === 'H8' || cCur === 'H8' || rCur === 'ABS' || cCur === 'ABS') {
+            validDisjoint = false;
+            break;
+          }
+          if (rSet.has(d) && !cSet.has(d) && cCur !== 'OFF') {
+            validDisjoint = false;
+            break;
+          }
+          if (cSet.has(d) && !rSet.has(d) && rCur !== 'OFF') {
+            validDisjoint = false;
+            break;
+          }
+        }
+        if (!validDisjoint) continue;
+
+        const swappedRows = cloneRows(currentRows);
+        for (const d of unionDates) {
+          swappedRows[employee][d] = cSet.has(d) ? requestedShift : 'OFF';
+          swappedRows[candidate][d] = rSet.has(d) ? rBlock.shift : 'OFF';
+        }
+
+        const directEval = evaluateCandidateScheduleTier(
+          swappedRows, monthDates, roster, year, month, targetNorm, baselineHard
+        );
+        const isShifted = !(rBlock.dates[0] === cBlock.dates[0] && rBlock.dates[rBlock.dates.length - 1] === cBlock.dates[cBlock.dates.length - 1]);
+        if (directEval !== null) {
+          registerProposal(
+            candidate,
+            rBlock.dates,
+            cBlock.dates,
+            rBlock.shift,
+            'WHOLE_BLOCK',
+            directEval.tier,
+            0,
+            directEval.cycleBreaks,
+            swappedRows,
+            isShifted ? `Date-shifted full block swap (${rBlock.dates.length}d)` : undefined
+          );
+        } else {
+          const repaired = tryMinimalBoundaryRepair(swappedRows, candidate, new Set(unionDates));
+          if (repaired) {
+            registerProposal(
+              candidate,
+              rBlock.dates,
+              cBlock.dates,
+              rBlock.shift,
+              'WHOLE_BLOCK',
+              repaired.tier,
+              repaired.extraEdits,
+              repaired.cycleBreaks,
+              repaired.rows,
+              repaired.note
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // Pass 2: Partial-block (overlapping dates) & single-day swaps
+  for (const { isoDate } of monthDates) {
+    const curShift = shiftKey(currentRows[employee]?.[isoDate] ?? 'OFF');
+    if (curShift === requestedShift || !isWorkingShift(curShift) || curShift === 'MID') continue;
+
+    for (const candidate of rotatingCandidates) {
+      const candShift = shiftKey(currentRows[candidate]?.[isoDate] ?? 'OFF');
+      if (candShift !== requestedShift) continue;
+
+      const rBlock = detectShiftBlock({ ...roster, rows: currentRows }, employee, isoDate, currentRows);
+      const cBlock = detectShiftBlock({ ...roster, rows: currentRows }, candidate, isoDate, currentRows);
+      const rDates = blockDateRange(rBlock).filter((d) => monthIsoSet.has(d));
+      const cSet = new Set(blockDateRange(cBlock).filter((d) => monthIsoSet.has(d)));
+      const overlap = rDates.filter((d) => cSet.has(d));
+
+      if (overlap.length > 1) {
+        const partialRows = swapEmployeeShifts(currentRows, employee, candidate, overlap);
+        const evalRes = evaluateCandidateScheduleTier(
+          partialRows, monthDates, roster, year, month, targetNorm, baselineHard
+        );
+        if (evalRes !== null) {
+          registerProposal(candidate, overlap, overlap, curShift, 'PARTIAL_BLOCK', evalRes.tier, 0, evalRes.cycleBreaks, partialRows);
+        }
+      }
+
+      const dayRows = swapEmployeeShifts(currentRows, employee, candidate, [isoDate]);
+      const dayEval = evaluateCandidateScheduleTier(
+        dayRows, monthDates, roster, year, month, targetNorm, baselineHard
+      );
+      if (dayEval !== null) {
+        registerProposal(candidate, [isoDate], [isoDate], curShift, 'DAY_ONLY', dayEval.tier, 0, dayEval.cycleBreaks, dayRows);
+      }
+    }
+  }
+
+  if (proposals.length > 0) {
+    const typeRank = (t: CandidateProposal['type']) => (t === 'WHOLE_BLOCK' ? 3 : t === 'PARTIAL_BLOCK' ? 2 : 1);
+    const sorted = [...proposals].sort((a, b) => {
+      if (a.tier !== b.tier) return a.tier - b.tier;
+      if (a.extraEdits !== b.extraEdits) return a.extraEdits - b.extraEdits;
+      if (a.cycleBreaks !== b.cycleBreaks) return a.cycleBreaks - b.cycleBreaks;
+      const tr = typeRank(b.type) - typeRank(a.type);
+      if (tr !== 0) return tr;
+      if (b.requesterDates.length !== a.requesterDates.length) {
+        return b.requesterDates.length - a.requesterDates.length;
+      }
+      const empCmp = a.otherEmployee.localeCompare(b.otherEmployee);
+      return empCmp !== 0 ? empCmp : a.isoDate.localeCompare(b.isoDate);
+    });
+
+    const rotOffset = simulationVariant > 0 ? simulationVariant % sorted.length : 0;
+    const rotated = rotOffset === 0 ? sorted : [...sorted.slice(rotOffset), ...sorted.slice(0, rotOffset)];
+
+    const reservedEmpDates = new Set<string>();
+    const selected: CandidateProposal[] = [];
+    let cumulativeRows = cloneRows(currentRows);
+
+    for (const prop of rotated) {
+      const touchesReserved =
+        prop.requesterDates.some((d) => reservedEmpDates.has(`${employee}|${d}`)) ||
+        prop.candidateDates.some((d) => reservedEmpDates.has(`${prop.otherEmployee}|${d}`));
+      if (touchesReserved) continue;
+
+      // Apply proposal onto cumulativeRows and re-verify non-conflicting legality
+      const testRows = cloneRows(cumulativeRows);
+      let conflict = false;
+      const unionDates = Array.from(new Set([...prop.requesterDates, ...prop.candidateDates]));
+      for (const d of unionDates) {
+        if (
+          shiftKey(testRows[employee]?.[d] ?? 'OFF') !== shiftKey(currentRows[employee]?.[d] ?? 'OFF') ||
+          shiftKey(testRows[prop.otherEmployee]?.[d] ?? 'OFF') !== shiftKey(currentRows[prop.otherEmployee]?.[d] ?? 'OFF')
+        ) {
+          conflict = true;
+          break;
+        }
+        testRows[employee][d] = prop.resultingRows[employee][d];
+        testRows[prop.otherEmployee][d] = prop.resultingRows[prop.otherEmployee][d];
+      }
+      if (conflict) continue;
+
+      const stepTier = evaluateCandidateScheduleTier(
+        testRows, monthDates, roster, year, month, targetNorm, baselineHard
+      );
+      if (stepTier === null) continue;
+
+      cumulativeRows = testRows;
+      prop.requesterDates.forEach((d) => reservedEmpDates.add(`${employee}|${d}`));
+      prop.candidateDates.forEach((d) => reservedEmpDates.add(`${prop.otherEmployee}|${d}`));
+      selected.push(prop);
+    }
+
+    const best = selected[0];
+    if (best) {
+      const wholeGood = selected.filter((s) => s.type === 'WHOLE_BLOCK' && s.status === 'good').length;
+      const withAdjustments = selected.filter((s) => s.extraEdits > 0).length;
+      return {
+        possible: true,
+        targetShift: requestedShift,
+        swaps: selected.map(({ employee, otherEmployee, isoDate, candidateIsoDate, from, to, type, status, tier, extraEdits, adjustmentNote }) => ({
+          employee,
+          otherEmployee,
+          isoDate,
+          candidateIsoDate,
+          from,
+          to,
+          type,
+          status,
+          tier,
+          extraEdits,
+          adjustmentNote,
+        })),
+        finalRoster: cumulativeRows,
+        summary: `Found ${selected.length} legal ${shiftLabel(requestedShift)} swap${selected.length === 1 ? '' : 's'} for ${employee}: ${wholeGood} whole-block optimal${withAdjustments > 0 ? `, ${withAdjustments} with minimal boundary adjustment` : ''}.`,
+        firstAttempt: `${best.isoDate} with ${best.otherEmployee} (${best.type})`,
+      };
+    }
   }
 
   return {
@@ -1209,7 +1190,7 @@ export function findShiftTransformationPreview(
     swaps: [],
     finalRoster: currentRows,
     firstAttempt: undefined,
-    summary: `No eligible ${shiftLabel(requestedShift)} swaps were found for ${employee} in this month under the normal swap rules.`,
+    summary: `No legal ${shiftLabel(requestedShift)} swaps (including shifted blocks or 1–2 day boundary adjustments) were found for ${employee} in this month.`,
   };
 }
 
@@ -1667,237 +1648,6 @@ export function eventForIso(roster: RosterData, employee: string, isoDate: strin
 }
 
 // ---------------------------------------------------------------------------
-// Debt-aware rebalancing — calculates imbalance between two employees and
-// suggests specific days to trade for rebalancing.
-//
-// Scenario: You work 2-3-4, they work 1-2-3-4. You take their whole block
-// (1-2-3-4) and they take yours (2-3-4). Net: you received 4 days, gave 3.
-// You owe them 1 day. The system should suggest which day you could give them
-// from your roster to settle the debt.
-// ---------------------------------------------------------------------------
-
-export type BlockTrade = {
-  giver: string;      // employee who gives away these dates
-  receiver: string;   // employee who receives these dates
-  dates: string[];    // ISO dates
-};
-
-export type TradeBalance = {
-  employeeA: string;
-  employeeB: string;
-  aNetDays: number;     // + = A received more (owes B), - = A gave more (B owes A)
-  aNetHours: number;    // + = A received more hours, - = A gave more hours
-  imbalanceDays: number; // absolute value of net days (always >= 0)
-  whoOwes: string;      // employee who owes (received more than they gave)
-  owedTo: string;       // employee who is owed (gave more than they received)
-};
-
-export type RebalancingSuggestion = {
-  date: string;
-  from: string;         // current holder of shift (would give it away)
-  to: string;           // would receive the shift
-  fromShift: string;    // shift the giver currently has
-  toShift: string;      // shift the receiver currently has
-  compatibility: SwapCompatibilityResult;
-  settlesDays: number;  // usually 1
-  settlesHours: number; // hour value of the shift being given
-};
-
-/**
- * Calculates net trade balance from a list of proposed block trades.
- * Positive aNetDays/aNetHours means employeeA is up (received more → owes B).
- */
-export function calculateTradeBalance(
-  roster: RosterData,
-  trades: BlockTrade[],
-): TradeBalance | null {
-  if (!roster || trades.length === 0) return null;
-
-  // Gather the two unique employees involved
-  const involved = new Set<string>();
-  trades.forEach((t) => { involved.add(t.giver); involved.add(t.receiver); });
-  const employees = Array.from(involved);
-  if (employees.length !== 2) return null;
-
-  const [employeeA, employeeB] = employees;
-
-  let aReceivedDays = 0;
-  let aReceivedHours = 0;
-  let aGaveDays = 0;
-  let aGaveHours = 0;
-
-  trades.forEach((trade) => {
-    trade.dates.forEach((isoDate) => {
-      const shift = shiftKey(roster.rows[trade.giver]?.[isoDate] ?? 'OFF');
-      const hours = shiftHourValues[shift] ?? 0;
-      const isWorkDay = isWorkingShift(shift);
-
-      if (trade.giver === employeeA && trade.receiver === employeeB) {
-        if (isWorkDay) aGaveDays += 1;
-        aGaveHours += hours;
-      } else if (trade.giver === employeeB && trade.receiver === employeeA) {
-        if (isWorkDay) aReceivedDays += 1;
-        aReceivedHours += hours;
-      }
-    });
-  });
-
-  const aNetDays = aReceivedDays - aGaveDays;
-  const aNetHours = aReceivedHours - aGaveHours;
-  const imbalanceDays = Math.abs(aNetDays);
-  const whoOwes = aNetDays > 0 || (aNetDays === 0 && aNetHours > 0) ? employeeA : employeeB;
-  const owedTo = whoOwes === employeeA ? employeeB : employeeA;
-
-  return {
-    employeeA,
-    employeeB,
-    aNetDays,
-    aNetHours,
-    imbalanceDays,
-    whoOwes,
-    owedTo,
-  };
-}
-
-/**
- * Suggests same-day rebalancing trades where `owes` gives shifts to `owedTo`.
- * Only returns trades that are compatible (not blocked), sorted best first.
- *
- * @param targetDays  — how many days of debt to settle (0 = ignore day count)
- * @param targetHours — how many hours of debt to settle (0 = ignore hours)
- * @param excludeDates — dates already in the proposed trade (optional)
- */
-export function suggestRebalancingTrades(
-  roster: RosterData,
-  owes: string,
-  owedTo: string,
-  targetDays: number = 0,
-  targetHours: number = 0,
-  excludeDates: string[] = [],
-  monthContext?: { month: number; year: number },
-  preferredShift?: string,
-): RebalancingSuggestion[] {
-  if (!roster || !roster.employees.includes(owes) || !roster.employees.includes(owedTo)) return [];
-
-  const excludeSet = new Set(excludeDates);
-  const suggestions: RebalancingSuggestion[] = [];
-
-  for (const { isoDate } of roster.dateColumns) {
-    if (excludeSet.has(isoDate)) continue;
-    if (monthContext && !isSameMonth(isoDate, monthContext.month, monthContext.year)) continue;
-
-    const fromShift = shiftKey(roster.rows[owes]?.[isoDate] ?? 'OFF');
-    if (!isWorkingShift(fromShift)) continue;
-
-    const toShift = shiftKey(roster.rows[owedTo]?.[isoDate] ?? 'OFF');
-
-    const compatibility = evaluateShiftSwapCompatibility(roster, owedTo, isoDate, owes, isoDate);
-    if (!compatibility.compatible) continue;
-
-    const settlesDays = 1;
-    const settlesHours = shiftHourValues[fromShift] ?? 0;
-
-    if (targetDays > 0 && settlesDays > targetDays) continue;
-    if (targetHours > 0 && settlesHours > targetHours) continue;
-
-    suggestions.push({
-      date: isoDate,
-      from: owes,
-      to: owedTo,
-      fromShift,
-      toShift,
-      compatibility,
-      settlesDays,
-      settlesHours,
-    });
-  }
-
-  const preferred = preferredShift ? shiftKey(preferredShift) : null;
-  return suggestions.sort((a, b) => {
-    const aSameType = preferred ? (a.fromShift === preferred ? 2 : 0) : 0;
-    const bSameType = preferred ? (b.fromShift === preferred ? 2 : 0) : 0;
-    const sameTypeDiff = bSameType - aSameType;
-    if (sameTypeDiff !== 0) return sameTypeDiff;
-
-    const aEdge = isBlockBoundary(roster, a.from, a.date) ? 1 : 0;
-    const bEdge = isBlockBoundary(roster, b.from, b.date) ? 1 : 0;
-    const edgeDiff = bEdge - aEdge;
-    if (edgeDiff !== 0) return edgeDiff;
-
-    const scoreDiff = b.compatibility.score - a.compatibility.score;
-    if (scoreDiff !== 0) return scoreDiff;
-    return a.date.localeCompare(b.date);
-  });
-}
-
-/**
- * Full roster scan between two employees. Finds every same-day trade
- * opportunity in both directions, scored by compatibility.
- */
-export function findAllRebalancingOpportunities(
-  roster: RosterData,
-  employeeA: string,
-  employeeB: string,
-  context?: { month?: number; year?: number; preferredShift?: string },
-): RebalancingSuggestion[] {
-  if (!roster || !roster.employees.includes(employeeA) || !roster.employees.includes(employeeB)) return [];
-
-  const monthContext = context && typeof context.month === 'number' && typeof context.year === 'number'
-    ? { month: context.month, year: context.year }
-    : undefined;
-
-  const aToB = suggestRebalancingTrades(
-    roster,
-    employeeA,
-    employeeB,
-    0,
-    0,
-    [],
-    monthContext,
-    context?.preferredShift,
-  );
-  const bToA = suggestRebalancingTrades(
-    roster,
-    employeeB,
-    employeeA,
-    0,
-    0,
-    [],
-    monthContext,
-    context?.preferredShift,
-  );
-
-  return [...aToB, ...bToA].sort((a, b) => {
-    const aScore = (a.fromShift === context?.preferredShift ? 3 : 0) + (isBlockBoundary(roster, a.from, a.date) ? 2 : 0) + a.compatibility.score;
-    const bScore = (b.fromShift === context?.preferredShift ? 3 : 0) + (isBlockBoundary(roster, b.from, b.date) ? 2 : 0) + b.compatibility.score;
-    const scoreDiff = bScore - aScore;
-    if (scoreDiff !== 0) return scoreDiff;
-    return a.date.localeCompare(b.date);
-  });
-}
-
-/** Plain-text rebalancing request the giver can copy and send. */
-export function buildRebalancingMessage(
-  to: string,
-  date: string,
-  shift: string,
-  result: SwapCompatibilityResult,
-): string {
-  const severityLabel = result.severity === 'good' ? 'Good' : result.severity === 'warning' ? 'Needs review' : 'Blocked';
-  return [
-    `Hi ${to}, to rebalance our shifts:`,
-    `I can give you my ${shiftLabel(shift)} on ${date}.`,
-    `Compatibility: ${severityLabel}.`,
-    ...result.reasons.map((reason) => `- ${reason}`),
-  ].join('\n');
-}
-
-// ---------------------------------------------------------------------------
-// "Liquid Glass" surface tokens — shared material used by App.tsx (nav bar,
-// cards) and DayDetailsModal.tsx (sheet) so the frosted-glass look stays
-// consistent instead of drifting between hand-written Tailwind strings.
-// ---------------------------------------------------------------------------
-
 export const GLASS_CARD =
   'rounded-[28px] bg-white/70 shadow-[0_1px_0_0_rgba(255,255,255,0.6)_inset,0_10px_30px_-12px_rgba(0,0,0,0.14)] ring-1 ring-black/[0.04] backdrop-blur-xl dark:bg-white/[0.05] dark:shadow-[0_1px_0_0_rgba(255,255,255,0.06)_inset,0_10px_30px_-12px_rgba(0,0,0,0.55)] dark:ring-white/[0.08]';
 
