@@ -6,13 +6,11 @@
 export const EMPLOYEE_CODES: Record<string, string> = {
   'Palade Alexandru-Ionut': '697',
   'Debona Andrei-Laurentiu': '4747',
-  'Stan Antonio-Claudiu': '1646',
   'Olteanu Ionut-Lucian': '14776',
   'Urzica Ion-Alexandru': '2868',
   'Nica Bogdan-Alexandru': '5816',
   'Toma Mihai': '14331',
   'Gheorghe Adrian Marinescu': '14739',
-  'Jimboreanu Adelin-Cosmin': '2732',
   'Tir George Cristian': '5',
   'Prisecaru Alexandru-Ionut': '14845',
   'Stoian Alexandru-Gabriel': '14846',
@@ -23,18 +21,28 @@ export const EMPLOYEE_CODES: Record<string, string> = {
 export const EMPLOYEE_ALIASES: Record<string, string> = {
   'Alex Palade': 'Palade Alexandru-Ionut',
   'Andrei Debona': 'Debona Andrei-Laurentiu',
-  'Antonio Stan': 'Stan Antonio-Claudiu',
   'Lucian Olteanu': 'Olteanu Ionut-Lucian',
   'Alex Urzica': 'Urzica Ion-Alexandru',
   'Bogdan Nica': 'Nica Bogdan-Alexandru',
   'Toma Mihai': 'Toma Mihai',
   'Adrian Marinescu': 'Gheorghe Adrian Marinescu',
-  'Adelin Jimboreanu': 'Jimboreanu Adelin-Cosmin',
   'George Tir': 'Tir George Cristian',
   'Alexandru Prisecaru': 'Prisecaru Alexandru-Ionut',
   'Alexandru Stoian': 'Stoian Alexandru-Gabriel',
   'Stefan Corneci': 'Corneci Stefan-Cristian',
 };
+
+export const REMOVED_EMPLOYEES = new Set<string>([
+  'Stan Antonio-Claudiu',
+  'Jimboreanu Adelin-Cosmin',
+]);
+
+export function isRemovedEmployee(name: string): boolean {
+  const trimmed = name.trim();
+  if (REMOVED_EMPLOYEES.has(trimmed)) return true;
+  const lower = trimmed.toLowerCase();
+  return lower.includes('jimboreanu') || (lower.includes('stan') && lower.includes('antonio'));
+}
 
 export const AUTH_STORAGE_KEY = 'work-schedule-auth-user';
 export const AUTH_TOKEN_STORAGE_KEY = 'work-schedule-auth-token';
@@ -46,10 +54,7 @@ export const AUTH_TOKEN_STORAGE_KEY = 'work-schedule-auth-token';
 export const SUSPENDED_PERIOD = {
   startDate: '2026-10-22',
   endDate: '2026-11-05',
-  employees: new Set<string>([
-    'Stan Antonio-Claudiu',
-    'Jimboreanu Adelin-Cosmin',
-  ]),
+  employees: new Set<string>(),
 };
 
 export const SUSPENDED_EMPLOYEES = SUSPENDED_PERIOD.employees;

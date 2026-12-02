@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState, useCallback, Suspense, lazy } fro
 import { BarChart3, Calendar as CalendarIcon, Check, ChevronLeft, ChevronRight, ChevronDown, Moon, Search, Settings2, Sun, Users, Wallet, CheckSquare, Plus, Trash2, Bell, AlertTriangle, Edit2, X, UploadCloud, Loader2, Cloud, ShieldCheck, LogOut, Lock, ArrowLeftRight, Save, Sparkles, RotateCcw, CheckCircle2, AlertCircle, Send, CalendarRange } from 'lucide-react';
 import type { RosterData, ShiftEvent } from './types';
 import { parseRoster, mergeRosters } from './parser';
+import { isRemovedEmployee } from './authConfig';
 
 const ScheduleBuilderTab = lazy(() => import('./ScheduleBuilderTab'));
 import { countLegalWorkingDaysInMonth } from './schedule';
@@ -123,13 +124,18 @@ type ScheduleJson = {
 };
 
 function hydrateRoster(json: ScheduleJson): RosterData {
+  const employees = json.employees.filter((emp) => !isRemovedEmployee(emp));
+  const rows: Record<string, Record<string, string>> = {};
+  for (const emp of employees) {
+    if (json.rows[emp]) rows[emp] = json.rows[emp];
+  }
   return {
     fileName: json.fileName,
     month: json.month,
     year: json.year,
-    employees: json.employees,
+    employees,
     dateColumns: json.dateColumns.map(({ isoDate }, index) => ({ index, isoDate, date: new Date(`${isoDate}T00:00:00`) })),
-    rows: json.rows,
+    rows,
   };
 }
 

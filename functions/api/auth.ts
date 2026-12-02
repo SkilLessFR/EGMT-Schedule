@@ -16,13 +16,11 @@ interface PagesContext {
 const DEFAULT_EMPLOYEE_CODES: Record<string, string> = {
   'Palade Alexandru-Ionut': '697',
   'Debona Andrei-Laurentiu': '4747',
-  'Stan Antonio-Claudiu': '1646',
   'Olteanu Ionut-Lucian': '14776',
   'Urzica Ion-Alexandru': '2868',
   'Nica Bogdan-Alexandru': '5816',
   'Toma Mihai': '14331',
   'Gheorghe Adrian Marinescu': '14739',
-  'Jimboreanu Adelin-Cosmin': '2732',
   'Tir George Cristian': '5',
   'Prisecaru Alexandru-Ionut': '14845',
   'Stoian Alexandru-Gabriel': '14846',

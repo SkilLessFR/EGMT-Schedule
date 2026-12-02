@@ -1,5 +1,6 @@
 import type * as XLSX from 'xlsx';
 import type { RosterData, ShiftEvent } from './types';
+import { isRemovedEmployee } from './authConfig';
 
 const monthNames = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 const dateHeaderPattern = /^\s*(\d{1,2})\s*[-\s/]\s*([A-Za-z]{3,})\b/;
@@ -116,7 +117,7 @@ export async function parseRoster(file: File): Promise<RosterData> {
 
   for (let rowIndex = headerRow + 1; rowIndex <= range.e.r; rowIndex += 1) {
     const employee = cellText(XLSX, sheet, rowIndex, employeeCol);
-    if (!likelyName(employee)) continue;
+    if (!likelyName(employee) || isRemovedEmployee(employee)) continue;
 
     const shifts: Record<string, string> = {};
     dateColumns.forEach(({ index, isoDate }) => {
@@ -143,7 +144,9 @@ export function eventsForEmployee(roster: RosterData, employee: string): ShiftEv
 }
 
 export function mergeRosters(existing: RosterData, incoming: RosterData): RosterData {
-  const employeeSet = new Set<string>([...existing.employees, ...incoming.employees]);
+  const employeeSet = new Set<string>(
+    [...existing.employees, ...incoming.employees].filter((emp) => !isRemovedEmployee(emp))
+  );
   const employees = Array.from(employeeSet);
 
   const dateMap = new Map<string, RosterData['dateColumns'][number]>();
