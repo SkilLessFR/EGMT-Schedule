@@ -736,6 +736,7 @@ export type ShiftTransformationSwap = {
   tier?: ComplianceTier;
   extraEdits?: number;
   adjustmentNote?: string;
+  previewRows?: Record<string, Record<string, string>>;
 };
 
 export type ShiftTransformationResult = {
@@ -1389,7 +1390,7 @@ export function findShiftTransformationPreview(
       return {
         possible: true,
         targetShift: requestedShift,
-        swaps: selected.map(({ employee, otherEmployee, isoDate, candidateIsoDate, from, to, type, status, tier, extraEdits, adjustmentNote }) => ({
+        swaps: selected.map(({ employee, otherEmployee, isoDate, candidateIsoDate, from, to, type, status, tier, extraEdits, adjustmentNote, resultingRows }) => ({
           employee,
           otherEmployee,
           isoDate,
@@ -1401,6 +1402,7 @@ export function findShiftTransformationPreview(
           tier,
           extraEdits,
           adjustmentNote,
+          previewRows: resultingRows,
         })),
         finalRoster: cumulativeRows,
         summary: `Found ${selected.length} legal ${shiftLabel(requestedShift)} swap${selected.length === 1 ? '' : 's'} for ${employee}: ${wholeCount} full-block, ${partialCount} partial-block${adjustedCount > 0 ? ` (${adjustedCount} shifted/adjusted)` : ''}.`,
@@ -1919,6 +1921,7 @@ export type EnhancedSwapCandidate = SwapCandidateResult & {
   partialBlockNote?: string;
   smartBlockNote?: string;
   smartBlockShift?: string;
+  smartPreviewRows?: Record<string, Record<string, string>>;
 };
 
 /**
@@ -2105,7 +2108,7 @@ export function findEnhancedSwapCandidates(
   const reqDates = blockDateRange(requesterBlock);
 
   // Discover shifted, boundary-repaired, or ±1d settlement block trades for requesterBlock
-  const smartByEmployee = new Map<string, { note: string; targetShift: string }>();
+  const smartByEmployee = new Map<string, { note: string; targetShift: string; previewRows?: Record<string, Record<string, string>> }>();
   if (isWorkingShift(requesterBlock.shift) && requesterBlock.shift !== 'MID' && !NON_ROTATING_EMPLOYEES.includes(employee)) {
     const [yStr, mStr] = isoDate.split('-');
     const year = monthContext?.year ?? Number(yStr);
@@ -2122,6 +2125,7 @@ export function findEnhancedSwapCandidates(
           smartByEmployee.set(sw.otherEmployee, {
             note: `${shiftLabel(targetShift)} — ${sw.adjustmentNote}`,
             targetShift,
+            previewRows: sw.previewRows,
           });
         }
       }
@@ -2166,9 +2170,43 @@ export function findEnhancedSwapCandidates(
         partialBlockNote,
         smartBlockNote: smart?.note,
         smartBlockShift: smart?.targetShift,
+        smartPreviewRows: smart?.previewRows,
       };
     })
     .sort((a, b) => b.score - a.score || a.employee.localeCompare(b.employee));
+}
+
+export type SwapPreviewGroupKey =
+  | 'whole-block'
+  | 'smart-block'
+  | 'remaining-block'
+  | 'partial-block'
+  | 'day-only'
+  | 'off-day';
+
+export function buildSwapPreviewRows(
+  roster: RosterData,
+  requester: string,
+  isoDate: string,
+  candidate: EnhancedSwapCandidate,
+  groupKey: SwapPreviewGroupKey,
+): Record<string, Record<string, string>> {
+  if (groupKey === 'smart-block' && candidate.smartPreviewRows) {
+    return Object.fromEntries(
+      Object.entries(candidate.smartPreviewRows).map(([emp, row]) => [emp, { ...row }]),
+    );
+  }
+  let dates: string[];
+  if (groupKey === 'whole-block') {
+    dates = blockDateRange(candidate.requesterBlock);
+  } else if (groupKey === 'remaining-block') {
+    dates = remainderOfBlockDates(roster, requester, isoDate);
+  } else if (groupKey === 'partial-block') {
+    dates = candidate.overlapDates.length > 0 ? candidate.overlapDates : [isoDate];
+  } else {
+    dates = [isoDate];
+  }
+  return swapEmployeeShifts(roster.rows, requester, candidate.employee, dates);
 }
 
 /**

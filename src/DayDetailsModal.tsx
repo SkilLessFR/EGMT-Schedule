@@ -1,15 +1,17 @@
 import type React from 'react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronLeft, ChevronRight, Activity, Users, ShieldAlert, Layers, ArrowLeftRight, Check, AlertCircle, XCircle, Send, Loader2 } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, Activity, Users, ShieldAlert, Layers, ArrowLeftRight, Check, AlertCircle, XCircle, Send, Loader2, Eye } from 'lucide-react';
 import type { RosterData, ShiftEvent } from './types';
 import { sendSwapNotificationRequest } from './swapNotificationService';
 import {
   type AllShiftsGroup,
   type DailyRoster,
   type EnhancedSwapCandidate,
+  type SwapPreviewGroupKey,
   type SwapSeverity,
   buildAllShiftsGroups,
   buildEnhancedSwapRequestMessage,
+  buildSwapPreviewRows,
   findEnhancedSwapCandidates,
   groupForShift,
   initials,
@@ -130,11 +132,19 @@ const SEVERITY_STYLES: Record<SwapSeverity, { label: string; text: string; ring:
   blocked: { label: 'Blocked', text: 'text-red-400', ring: 'ring-red-500/30', Icon: XCircle },
 };
 
+export type SwapPreviewRequest = {
+  rows: Record<string, Record<string, string>>;
+  partner: string;
+  groupLabel: string;
+  note?: string;
+};
+
 const SwapCandidateRow = memo(function SwapCandidateRow({
   candidate,
   expanded,
   onToggle,
   onSend,
+  onPreview,
   isSending,
   isSent,
 }: {
@@ -142,6 +152,7 @@ const SwapCandidateRow = memo(function SwapCandidateRow({
   expanded: boolean;
   onToggle: () => void;
   onSend: () => void;
+  onPreview?: () => void;
   isSending: boolean;
   isSent: boolean;
 }) {
@@ -157,18 +168,36 @@ const SwapCandidateRow = memo(function SwapCandidateRow({
 
   return (
     <div className={`rounded-xl border border-white/5 bg-zinc-950/50 ring-1 ${ring} transition-colors`}>
-      <button onClick={onToggle} className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left" aria-expanded={expanded}>
-        <div className="flex min-w-0 items-center gap-2">
-          <span className={`inline-block size-1.5 shrink-0 rounded-full shadow-[0_0_8px_currentColor] ${solidColorFor(displayShift)}`}/>
-          <span className="truncate font-sans text-[13px] text-zinc-200">{candidate.employee}</span>
-          <span className="shrink-0 font-mono text-[9px] uppercase tracking-wider text-zinc-500">{shiftLabel(displayShift)}</span>
-        </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          <Icon className={`size-3.5 ${text}`} />
-          <span className={`font-mono text-[10px] font-black uppercase tracking-wider ${text}`}>{label}</span>
-          <ChevronDown className={`size-3.5 text-zinc-500 transition-transform duration-300 ${expanded ? 'rotate-180' : ''}`}/>
-        </div>
-      </button>
+      <div className="flex w-full items-center gap-1.5 px-3 py-2">
+        <button
+          type="button"
+          onClick={onToggle}
+          className="flex min-w-0 flex-1 items-center justify-between gap-2 py-0.5 text-left cursor-pointer"
+          aria-expanded={expanded}
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <span className={`inline-block size-1.5 shrink-0 rounded-full shadow-[0_0_8px_currentColor] ${solidColorFor(displayShift)}`}/>
+            <span className="truncate font-sans text-[13px] text-zinc-200">{candidate.employee}</span>
+            <span className="shrink-0 font-mono text-[9px] uppercase tracking-wider text-zinc-500">{shiftLabel(displayShift)}</span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Icon className={`size-3.5 ${text}`} />
+            <span className={`font-mono text-[10px] font-black uppercase tracking-wider ${text}`}>{label}</span>
+            <ChevronDown className={`size-3.5 text-zinc-500 transition-transform duration-300 ${expanded ? 'rotate-180' : ''}`}/>
+          </div>
+        </button>
+        {onPreview && (
+          <button
+            type="button"
+            onClick={onPreview}
+            title={`Preview schedule after swapping with ${candidate.employee}`}
+            className="flex shrink-0 items-center gap-1 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2 py-1 font-mono text-[10px] font-bold uppercase tracking-wider text-cyan-300 transition-all hover:bg-cyan-500/20 active:scale-95 cursor-pointer"
+          >
+            <Eye className="size-3" />
+            <span>Preview</span>
+          </button>
+        )}
+      </div>
       {expanded && (
         <div className="space-y-3 border-t border-white/5 px-3 pb-3 pt-2.5">
           {isReview ? (
@@ -187,7 +216,17 @@ const SwapCandidateRow = memo(function SwapCandidateRow({
             </div>
           )}
 
-          <div className="flex items-center gap-2 pt-0.5">
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            {onPreview && (
+              <button
+                type="button"
+                onClick={onPreview}
+                className="flex items-center gap-1.5 rounded-xl border border-cyan-500/35 bg-cyan-500/15 px-3.5 py-2 font-mono text-[11px] font-black uppercase tracking-wider text-cyan-300 transition-all hover:bg-cyan-500/25 active:scale-95 cursor-pointer"
+              >
+                <Eye className="size-3.5" />
+                <span>Preview Change</span>
+              </button>
+            )}
             <button
               onClick={onSend}
               disabled={isSending}
@@ -236,12 +275,14 @@ const SwapFinderSection = memo(function SwapFinderSection({
   roster,
   expanded,
   onToggle,
+  onPreviewSwap,
 }: {
   candidates: EnhancedSwapCandidate[];
   requesterMessageParts: { requester: string; requesterShift: string; requesterDate: string } | null;
   roster: RosterData | null;
   expanded: boolean;
   onToggle: () => void;
+  onPreviewSwap?: (preview: SwapPreviewRequest) => void;
 }) {
   const [expandedEmployee, setExpandedEmployee] = useState<string | null>(null);
   const [sendingEmployee, setSendingEmployee] = useState<string | null>(null);
@@ -348,12 +389,12 @@ const SwapFinderSection = memo(function SwapFinderSection({
     });
 
     return [
-      { key: 'whole-block', label: 'Whole Block', items: wholeBlock },
-      { key: 'smart-block', label: 'Shifted / Adjusted Block', items: smartBlock },
-      { key: 'remaining-block', label: 'Remaining Block', items: remainingBlock },
-      { key: 'partial-block', label: 'Partial Block', items: partialBlock },
-      { key: 'day-only', label: 'Single Day', items: dayOnly },
-      { key: 'off-day', label: 'Off Day', items: offDay },
+      { key: 'whole-block' as SwapPreviewGroupKey, label: 'Whole Block', items: wholeBlock },
+      { key: 'smart-block' as SwapPreviewGroupKey, label: 'Shifted / Adjusted Block', items: smartBlock },
+      { key: 'remaining-block' as SwapPreviewGroupKey, label: 'Remaining Block', items: remainingBlock },
+      { key: 'partial-block' as SwapPreviewGroupKey, label: 'Partial Block', items: partialBlock },
+      { key: 'day-only' as SwapPreviewGroupKey, label: 'Single Day', items: dayOnly },
+      { key: 'off-day' as SwapPreviewGroupKey, label: 'Off Day', items: offDay },
     ];
   }, [candidates, requesterMessageParts, roster]);
 
@@ -412,6 +453,21 @@ const SwapFinderSection = memo(function SwapFinderSection({
                             expanded={expandedEmployee === `${group.key}-${candidate.employee}`}
                             onToggle={() => setExpandedEmployee((current) => (current === `${group.key}-${candidate.employee}` ? null : `${group.key}-${candidate.employee}`))}
                             onSend={() => handleSend(candidate)}
+                            onPreview={onPreviewSwap && roster && requesterMessageParts ? () => {
+                              const rows = buildSwapPreviewRows(
+                                roster,
+                                requesterMessageParts.requester,
+                                requesterMessageParts.requesterDate,
+                                candidate,
+                                group.key,
+                              );
+                              onPreviewSwap({
+                                rows,
+                                partner: candidate.employee,
+                                groupLabel: group.label,
+                                note: candidate.smartBlockNote || candidate.partialBlockNote || candidate.blockDebt?.debtReason,
+                              });
+                            } : undefined}
                             isSending={sendingEmployee === candidate.employee}
                             isSent={sentEmployees.has(candidate.employee)}
                           />
@@ -444,9 +500,10 @@ type DayDetailsModalProps = {
   onPrev: () => void;
   onNext: () => void;
   onClose: () => void;
+  onPreviewSwap?: (preview: SwapPreviewRequest) => void;
 };
 
-export default function DayDetailsModal({ event, dailyRoster, roster, selectedEmployee, canGoPrev, canGoNext, onPrev, onNext, onClose }: DayDetailsModalProps) {
+export default function DayDetailsModal({ event, dailyRoster, roster, selectedEmployee, canGoPrev, canGoNext, onPrev, onNext, onClose, onPreviewSwap }: DayDetailsModalProps) {
   const open = event != null;
 
   const [cachedEvent, setCachedEvent] = useState<ShiftEvent | null>(event);
@@ -867,7 +924,7 @@ export default function DayDetailsModal({ event, dailyRoster, roster, selectedEm
               {/* Main Structural Information Groups */}
               <div className="space-y-4">
                 <WorkingSection group={workingGroup}/>
-                <SwapFinderSection candidates={swapCandidates} requesterMessageParts={swapMessageParts} roster={roster} expanded={swapExpanded} onToggle={toggleSwapExpanded}/>
+                <SwapFinderSection candidates={swapCandidates} requesterMessageParts={swapMessageParts} roster={roster} expanded={swapExpanded} onToggle={toggleSwapExpanded} onPreviewSwap={onPreviewSwap}/>
                 <AllShiftsSection groups={allShiftsGroups} expanded={allShiftsExpanded} onToggle={toggleAllShiftsExpanded}/>
               </div>
 

@@ -1,7 +1,7 @@
 // App.tsx
 import type React from 'react';
 import { useEffect, useMemo, useRef, useState, useCallback, Suspense, lazy } from 'react';
-import { BarChart3, Calendar as CalendarIcon, Check, ChevronLeft, ChevronRight, ChevronDown, Moon, Search, Settings2, Sun, Users, Wallet, CheckSquare, Plus, Trash2, Bell, AlertTriangle, Edit2, X, UploadCloud, Loader2, Cloud, ShieldCheck, LogOut, Lock, ArrowLeftRight, Save, Sparkles, RotateCcw, CheckCircle2, AlertCircle, Send, CalendarRange } from 'lucide-react';
+import { BarChart3, Calendar as CalendarIcon, Check, ChevronLeft, ChevronRight, ChevronDown, Moon, Search, Settings2, Sun, Users, Wallet, CheckSquare, Plus, Trash2, Bell, AlertTriangle, Edit2, X, UploadCloud, Loader2, Cloud, ShieldCheck, LogOut, Lock, ArrowLeftRight, Save, Sparkles, RotateCcw, CheckCircle2, AlertCircle, Send, CalendarRange, Eye } from 'lucide-react';
 import type { RosterData, ShiftEvent } from './types';
 import { parseRoster, mergeRosters } from './parser';
 import { isRemovedEmployee } from './authConfig';
@@ -23,7 +23,7 @@ import {
   isNationalHoliday,
   ONLY_ON_SHIFT_NOTIFS_KEY,
 } from './scheduleUtils';
-import DayDetailsModal from './DayDetailsModal';
+import DayDetailsModal, { type SwapPreviewRequest } from './DayDetailsModal';
 import AuthPinModal from './AuthPinModal';
 import { AUTH_STORAGE_KEY, syncPushSubscriptionToKv } from './authConfig';
 import { NotificationSettingsCard, NotificationPromptBanner } from './NotificationManager';
@@ -319,6 +319,7 @@ export default function App() {
       }
 
       setRoster(payloadRoster);
+      setSwapPreview(null);
       localStorage.removeItem(LOCAL_ROSTER_STORAGE_KEY);
       setScheduleSource('kv');
       setCurrentMonth(parsedPreview.month);
@@ -783,6 +784,13 @@ export default function App() {
   const [solverTargetShift, setSolverTargetShift] = useState<string>('M');
   const [solverResult, setSolverResult] = useState<ReturnType<typeof findShiftTransformationPreview> | null>(null);
   const [solverSimulationVariant, setSolverSimulationVariant] = useState(0);
+  const [swapPreview, setSwapPreview] = useState<{
+    roster: RosterData;
+    requester: string;
+    partner: string;
+    groupLabel: string;
+    note?: string;
+  } | null>(null);
   const handleTabChange = useCallback((tab: 'calendar' | 'reports' | 'tasks' | 'settings' | 'solver' | 'builder') => {
     setActiveTab(tab);
     setSelectedEvent(null);
@@ -796,10 +804,11 @@ export default function App() {
     });
   }, []);
 
-  const events = useMemo(() => (roster && selectedEmployee ? eventsForEmployee(roster, selectedEmployee) : []), [roster, selectedEmployee]);
+  const displayRoster = useMemo(() => swapPreview?.roster ?? roster, [swapPreview, roster]);
+  const events = useMemo(() => (displayRoster && selectedEmployee ? eventsForEmployee(displayRoster, selectedEmployee) : []), [displayRoster, selectedEmployee]);
   const eventMap = useMemo(() => Object.fromEntries(events.map((e) => [e.isoDate, e])), [events]);
-  const rosterIndex = useMemo(() => buildRosterIndex(roster), [roster]);
-  const rosterDateSet = useMemo(() => new Set(roster?.dateColumns.map((d) => d.isoDate) ?? []), [roster]);
+  const rosterIndex = useMemo(() => buildRosterIndex(displayRoster), [displayRoster]);
+  const rosterDateSet = useMemo(() => new Set(displayRoster?.dateColumns.map((d) => d.isoDate) ?? []), [displayRoster]);
   const filteredEmployees = useMemo(() => roster?.employees.filter((name) => name.toLowerCase().includes(query.toLowerCase())) ?? [], [query, roster]);
   const isAlexandruStoian = useMemo(() => {
     const current = authenticatedEmployee || selectedEmployee;
@@ -815,29 +824,29 @@ export default function App() {
   const todayIso = useMemo(() => iso(new Date()), []);
 
   const selectedDayIndex = useMemo(() => {
-    if (!roster || !selectedEvent) return -1;
-    return roster.dateColumns.findIndex((d) => d.isoDate === selectedEvent.isoDate);
-  }, [roster, selectedEvent]);
+    if (!displayRoster || !selectedEvent) return -1;
+    return displayRoster.dateColumns.findIndex((d) => d.isoDate === selectedEvent.isoDate);
+  }, [displayRoster, selectedEvent]);
   const canGoPrevDay = selectedDayIndex > 0;
-  const canGoNextDay = roster ? selectedDayIndex !== -1 && selectedDayIndex < roster.dateColumns.length - 1 : false;
+  const canGoNextDay = displayRoster ? selectedDayIndex !== -1 && selectedDayIndex < displayRoster.dateColumns.length - 1 : false;
 
   const goToPrevDay = useCallback(() => {
     setSelectedEvent((current) => {
-      if (!current || !roster) return current;
-      const idx = roster.dateColumns.findIndex((d) => d.isoDate === current.isoDate);
+      if (!current || !displayRoster) return current;
+      const idx = displayRoster.dateColumns.findIndex((d) => d.isoDate === current.isoDate);
       if (idx <= 0) return current;
-      return eventForIso(roster, selectedEmployee, roster.dateColumns[idx - 1].isoDate);
+      return eventForIso(displayRoster, selectedEmployee, displayRoster.dateColumns[idx - 1].isoDate);
     });
-  }, [roster, selectedEmployee]);
+  }, [displayRoster, selectedEmployee]);
 
   const goToNextDay = useCallback(() => {
     setSelectedEvent((current) => {
-      if (!current || !roster) return current;
-      const idx = roster.dateColumns.findIndex((d) => d.isoDate === current.isoDate);
-      if (idx === -1 || idx >= roster.dateColumns.length - 1) return current;
-      return eventForIso(roster, selectedEmployee, roster.dateColumns[idx + 1].isoDate);
+      if (!current || !displayRoster) return current;
+      const idx = displayRoster.dateColumns.findIndex((d) => d.isoDate === current.isoDate);
+      if (idx === -1 || idx >= displayRoster.dateColumns.length - 1) return current;
+      return eventForIso(displayRoster, selectedEmployee, displayRoster.dateColumns[idx + 1].isoDate);
     });
-  }, [roster, selectedEmployee]);
+  }, [displayRoster, selectedEmployee]);
 
   const currentMonthEvents = useMemo(
     () => events.filter((event) => event.date.getMonth() === currentMonth && event.date.getFullYear() === currentYear),
@@ -1244,23 +1253,92 @@ export default function App() {
                 </div>
 
                 <div className="flex min-h-0 flex-1 flex-col px-3 pb-24 lg:px-0 lg:pb-4">
+                  {swapPreview && (
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2.5 text-[12px] shadow-sm">
+                      <div className="flex min-w-0 items-start gap-2.5">
+                        <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-xl bg-cyan-500/20 text-cyan-500">
+                          <Eye className="size-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-bold text-cyan-700 dark:text-cyan-300">
+                              Previewing Swap with {swapPreview.partner}
+                            </span>
+                            <span className="rounded-full border border-cyan-500/30 bg-cyan-500/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-cyan-700 dark:text-cyan-300">
+                              {swapPreview.groupLabel}
+                            </span>
+                            {selectedEmployee !== swapPreview.requester && (
+                              <span className="rounded-full bg-zinc-950/10 dark:bg-white/10 px-2 py-0.5 text-[10px] font-semibold text-zinc-700 dark:text-zinc-200">
+                                Viewing {selectedEmployee.split(' ')[0]}&apos;s shifts
+                              </span>
+                            )}
+                          </div>
+                          {swapPreview.note && (
+                            <p className="mt-0.5 text-[11px] text-zinc-600 dark:text-zinc-300 truncate max-w-2xl" title={swapPreview.note}>
+                              {swapPreview.note}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSelectedEmployee((cur) =>
+                              cur === swapPreview.requester ? swapPreview.partner : swapPreview.requester
+                            )
+                          }
+                          className="flex items-center gap-1.5 rounded-xl border border-cyan-500/30 bg-white/70 dark:bg-zinc-900/70 px-2.5 py-1.5 text-[11px] font-bold text-cyan-700 dark:text-cyan-300 hover:bg-white dark:hover:bg-zinc-900 transition-colors cursor-pointer"
+                          title="Switch between your calendar and partner's calendar in preview"
+                        >
+                          <ArrowLeftRight className="size-3.5" />
+                          <span>
+                            View {(selectedEmployee === swapPreview.requester ? swapPreview.partner : swapPreview.requester).split(' ')[0]}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedEmployee(swapPreview.requester);
+                            setSwapPreview(null);
+                          }}
+                          className="flex items-center gap-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 px-3 py-1.5 text-[11px] font-bold text-white shadow-sm transition-all active:scale-95 cursor-pointer"
+                        >
+                          <X className="size-3.5" />
+                          <span>Exit Preview</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   <div className="grid shrink-0 grid-cols-7 text-center text-[11px] font-semibold text-zinc-400">
                     {weekdays.map((day, i) => <div className="py-1.5" key={`${day}-${i}`}>{day}</div>)}
                   </div>
-                  <div className={`relative min-h-0 flex-1 overflow-hidden ${GLASS_CARD}`}>
+                  <div className={`relative min-h-0 flex-1 overflow-hidden ${GLASS_CARD} ${swapPreview ? 'ring-2 ring-cyan-500/40' : ''}`}>
                     <div ref={monthGridRef} onPointerDown={handleMonthPointerDown} style={{ touchAction: 'pan-y' }} className="grid h-full grid-cols-7 grid-rows-6">
                       {calendarDays.map((day) => {
                         const dayIso = iso(day); const inRoster = rosterDateSet.has(dayIso);
-                        const event = eventMap[dayIso] ?? (inRoster && roster ? { id: `${selectedEmployee}-${dayIso}-synthetic`, isoDate: dayIso, date: day, shift: 'OFF' } : undefined);
+                        const event = eventMap[dayIso] ?? (inRoster && displayRoster ? { id: `${selectedEmployee}-${dayIso}-synthetic`, isoDate: dayIso, date: day, shift: 'OFF' } : undefined);
                         const colors = event ? colorFor(event.shift) : { bg: '', text: '' };
                         const isOff = event && shiftKey(event.shift) === 'OFF'; const isToday = dayIso === todayIso;
                         const isHoliday = isNationalHoliday(dayIso);
+                        const origShift = shiftKey(roster?.rows[selectedEmployee]?.[dayIso] ?? 'OFF');
+                        const isPreviewChanged = Boolean(swapPreview) && inRoster && Boolean(event) && shiftKey(event!.shift) !== origShift;
                         return <button
                           key={dayIso} onClick={() => inRoster && event && setSelectedEvent(event)} disabled={!inRoster}
-                          className={`flex flex-col items-center justify-start gap-1 border-b border-r border-zinc-950/[0.04] pt-1.5 dark:border-white/[0.06] ${inRoster ? 'active:scale-[0.96]' : ''} ${day.getMonth() !== currentMonth ? 'opacity-30' : ''} ${isHoliday ? 'bg-red-500/10' : ''}`}
+                          className={`flex flex-col items-center justify-start gap-1 border-b border-r border-zinc-950/[0.04] pt-1.5 dark:border-white/[0.06] ${inRoster ? 'active:scale-[0.96]' : ''} ${day.getMonth() !== currentMonth ? 'opacity-30' : ''} ${isPreviewChanged ? 'bg-cyan-500/15 ring-1 ring-inset ring-cyan-500/45' : isHoliday ? 'bg-red-500/10' : ''}`}
                         >
                           <span className={`flex size-8 items-center justify-center rounded-full text-[18px] ${isToday ? 'bg-red-500 text-white font-bold' : isHoliday ? 'font-extrabold text-red-500 ring-2 ring-red-500' : ''}`}>{day.getDate()}</span>
-                          {event ? (isOff ? <span className="mt-0.5 size-1.5 rounded-full bg-zinc-300 dark:bg-zinc-600"/> : <span className={`mx-1 truncate rounded-full px-1.5 py-[1px] text-[9px] font-bold ${colors.bg} ${colors.text}`}>{event.shift}</span>) : null}
+                          {event ? (
+                            isPreviewChanged ? (
+                              <span className={`mx-1 truncate rounded-full px-1.5 py-[1px] text-[9px] font-extrabold ring-1 ring-cyan-500/60 ${isOff ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300' : `${colors.bg} ${colors.text}`}`}>
+                                {origShift} → {shiftKey(event.shift)}
+                              </span>
+                            ) : isOff ? (
+                              <span className="mt-0.5 size-1.5 rounded-full bg-zinc-300 dark:bg-zinc-600"/>
+                            ) : (
+                              <span className={`mx-1 truncate rounded-full px-1.5 py-[1px] text-[9px] font-bold ${colors.bg} ${colors.text}`}>{event.shift}</span>
+                            )
+                          ) : null}
                         </button>;
                       })}
                     </div>
@@ -1600,6 +1678,7 @@ export default function App() {
                       roster={roster}
                       onApplySchedule={async (updatedRoster, targetMonth, targetYear) => {
                         setRoster(updatedRoster);
+                        setSwapPreview(null);
                         setCurrentMonth(targetMonth);
                         setCurrentYear(targetYear);
                         const serialized = {
@@ -2298,11 +2377,23 @@ export default function App() {
           <DayDetailsModal
             event={selectedEvent}
             dailyRoster={selectedEvent ? rosterIndex[selectedEvent.isoDate] : undefined}
-            roster={roster}
+            roster={displayRoster}
             selectedEmployee={selectedEmployee}
             canGoPrev={canGoPrevDay} canGoNext={canGoNextDay}
             onPrev={goToPrevDay} onNext={goToNextDay}
             onClose={() => setSelectedEvent(null)}
+            onPreviewSwap={(preview: SwapPreviewRequest) => {
+              if (!roster) return;
+              setSwapPreview({
+                roster: { ...roster, rows: preview.rows },
+                requester: selectedEmployee,
+                partner: preview.partner,
+                groupLabel: preview.groupLabel,
+                note: preview.note,
+              });
+              setSelectedEvent(null);
+              setActiveTab('calendar');
+            }}
           />
 
           <AuthPinModal
