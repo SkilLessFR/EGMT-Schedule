@@ -252,30 +252,51 @@ interface ScheduleBuilderTabProps {
   initialSchedule?: GeneratedScheduleResult | null;
 }
 
+function getDefaultBuilderMonthYear(roster: RosterData | null): { year: number; month: number } {
+  if (roster && roster.dateColumns.length > 0) {
+    const seen = new Set<string>();
+    const monthsInOrder: Array<{ year: number; month: number }> = [];
+    for (const col of roster.dateColumns) {
+      const [yStr, mStr] = col.isoDate.split('-');
+      const y = Number(yStr);
+      const m = Number(mStr) - 1;
+      const key = `${y}-${m}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        monthsInOrder.push({ year: y, month: m });
+      }
+    }
+    monthsInOrder.sort((a, b) => (a.year - b.year) || (a.month - b.month));
+    let latestScheduled: { year: number; month: number } | null = null;
+    for (const entry of monthsInOrder) {
+      if (isHistoricalMonthInRoster(roster, entry.year, entry.month)) {
+        latestScheduled = entry;
+      }
+    }
+    if (latestScheduled) {
+      const next = new Date(latestScheduled.year, latestScheduled.month + 1, 1);
+      return { year: next.getFullYear(), month: next.getMonth() };
+    }
+  }
+  const now = new Date();
+  const next = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+  return { year: next.getFullYear(), month: next.getMonth() };
+}
+
 export default function ScheduleBuilderTab({
   roster,
   onApplySchedule,
   initialSchedule = null
 }: ScheduleBuilderTabProps) {
-  // Target month & year state (defaults to initialSchedule, current roster tail, or current month)
+  // Target month & year state (defaults to initialSchedule, or the next unscheduled month in order)
   const [targetYear, setTargetYear] = useState<number>(() => {
     if (initialSchedule) return initialSchedule.year;
-    if (roster && roster.dateColumns.length > 0) {
-      const last = roster.dateColumns[roster.dateColumns.length - 1];
-      const d = new Date(`${last.isoDate}T00:00:00`);
-      return d.getFullYear();
-    }
-    return new Date().getFullYear();
+    return getDefaultBuilderMonthYear(roster).year;
   });
 
   const [targetMonth, setTargetMonth] = useState<number>(() => {
     if (initialSchedule) return initialSchedule.month;
-    if (roster && roster.dateColumns.length > 0) {
-      const last = roster.dateColumns[roster.dateColumns.length - 1];
-      const d = new Date(`${last.isoDate}T00:00:00`);
-      return d.getMonth();
-    }
-    return new Date().getMonth();
+    return getDefaultBuilderMonthYear(roster).month;
   });
 
   // Target legal working days norm for the month (e.g. 21 in Dec 2026, 22 in Oct 2026) - set by law, not modifiable
@@ -496,10 +517,9 @@ export default function ScheduleBuilderTab({
   // Sync initial month and year once roster data loads if user hasn't explicitly navigated
   useEffect(() => {
     if (!initialSchedule && !hasUserNavigated && roster && roster.dateColumns.length > 0) {
-      const last = roster.dateColumns[roster.dateColumns.length - 1];
-      const d = new Date(`${last.isoDate}T00:00:00`);
-      setTargetYear(d.getFullYear());
-      setTargetMonth(d.getMonth());
+      const def = getDefaultBuilderMonthYear(roster);
+      setTargetYear(def.year);
+      setTargetMonth(def.month);
     }
   }, [initialSchedule, roster, hasUserNavigated]);
 
