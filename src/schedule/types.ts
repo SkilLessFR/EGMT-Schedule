@@ -29,6 +29,7 @@ export interface ScheduleBuilderOptions {
     employee: string;
     shifts: Record<string, string>;
   };
+  alignmentMode?: 'normal' | 'strict';
 }
 
 export interface DayCoverage {

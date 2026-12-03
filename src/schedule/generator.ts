@@ -564,35 +564,40 @@ export function generateBalancedSchedule(
   const prefSpec = options.preferredEmployeeSchedule;
   const prefEmpName = prefSpec?.employee ?? '';
   const prefEmpIdx = prefEmpName ? rotatingEmployees.indexOf(prefEmpName) : -1;
+  const isStrictAlign = prefEmpIdx !== -1 && options.alignmentMode === 'strict';
   const prefDayArr: string[] =
     prefEmpIdx !== -1
       ? dateColumns.map(({ isoDate }) => (prefSpec?.shifts?.[isoDate] ?? '').trim().toUpperCase())
       : [];
   const prefDayBonus = new Float64Array(daysCount * 4);
   if (prefEmpIdx !== -1) {
+    const matchMain = isStrictAlign ? -450 : -220;
+    const matchAlt = isStrictAlign ? -380 : -180;
+    const misMain = isStrictAlign ? 85 : 40;
+    const misAlt = isStrictAlign ? 75 : 35;
     for (let d = 0; d < daysCount; d++) {
       const p = prefDayArr[d];
       const base = d * 4;
       if (p === 'A') {
-        prefDayBonus[base + 0] = -180;
-        prefDayBonus[base + 1] = 35;
-        prefDayBonus[base + 2] = 35;
-        prefDayBonus[base + 3] = 35;
+        prefDayBonus[base + 0] = matchAlt;
+        prefDayBonus[base + 1] = misAlt;
+        prefDayBonus[base + 2] = misAlt;
+        prefDayBonus[base + 3] = misAlt;
       } else if (p === 'M') {
-        prefDayBonus[base + 0] = 35;
-        prefDayBonus[base + 1] = -180;
-        prefDayBonus[base + 2] = 35;
-        prefDayBonus[base + 3] = 35;
+        prefDayBonus[base + 0] = misAlt;
+        prefDayBonus[base + 1] = matchAlt;
+        prefDayBonus[base + 2] = misAlt;
+        prefDayBonus[base + 3] = misAlt;
       } else if (p === 'N') {
-        prefDayBonus[base + 0] = 40;
-        prefDayBonus[base + 1] = 40;
-        prefDayBonus[base + 2] = -220;
-        prefDayBonus[base + 3] = 40;
+        prefDayBonus[base + 0] = misMain;
+        prefDayBonus[base + 1] = misMain;
+        prefDayBonus[base + 2] = matchMain;
+        prefDayBonus[base + 3] = misMain;
       } else if (p === 'OFF') {
-        prefDayBonus[base + 0] = 40;
-        prefDayBonus[base + 1] = 40;
-        prefDayBonus[base + 2] = 40;
-        prefDayBonus[base + 3] = -220;
+        prefDayBonus[base + 0] = misMain;
+        prefDayBonus[base + 1] = misMain;
+        prefDayBonus[base + 2] = misMain;
+        prefDayBonus[base + 3] = matchMain;
       }
     }
   }
@@ -1440,6 +1445,7 @@ export function generateBalancedSchedule(
     };
 
     let strictTier0Winner: { result: GeneratedScheduleResult; matches: number } | null = null;
+    let bestStrictWinner: { result: GeneratedScheduleResult; matches: number; tier: ComplianceTier } | null = null;
 
     for (let ti = 0; ti < activeTiers.length; ti++) {
       const tier = activeTiers[ti];
@@ -1761,6 +1767,23 @@ export function generateBalancedSchedule(
         };
         if (prefEmpIdx === -1) return tierResult;
         const tierMatches = countMatchedDays(tierBestWinner.rows);
+        if (isStrictAlign) {
+          if (
+            !bestStrictWinner ||
+            tierMatches > bestStrictWinner.matches ||
+            (tierMatches === bestStrictWinner.matches && tier < bestStrictWinner.tier)
+          ) {
+            bestStrictWinner = {
+              result:
+                tier > 0
+                  ? { ...tierResult, alignmentNote: `Strict Tier ${tier} alignment (${tierMatches} matched days)` }
+                  : tierResult,
+              matches: tierMatches,
+              tier
+            };
+          }
+          continue;
+        }
         if (tier === 0) {
           strictTier0Winner = { result: tierResult, matches: tierMatches };
           continue;
@@ -1781,12 +1804,33 @@ export function generateBalancedSchedule(
       const s2Hit = tryStage2AtTier(tier);
       if (s2Hit) {
         if (prefEmpIdx === -1) return s2Hit;
+        const s2Matches = countMatchedDays(s2Hit.rows);
+        if (isStrictAlign) {
+          if (
+            !bestStrictWinner ||
+            s2Matches > bestStrictWinner.matches ||
+            (s2Matches === bestStrictWinner.matches && tier < bestStrictWinner.tier)
+          ) {
+            bestStrictWinner = {
+              result:
+                tier > 0
+                  ? { ...s2Hit, alignmentNote: `Strict Tier ${tier} alignment (${s2Matches} matched days)` }
+                  : s2Hit,
+              matches: s2Matches,
+              tier
+            };
+          }
+          continue;
+        }
         if (tier === 0) {
-          strictTier0Winner = { result: s2Hit, matches: countMatchedDays(s2Hit.rows) };
+          strictTier0Winner = { result: s2Hit, matches: s2Matches };
           continue;
         }
         return strictTier0Winner ? strictTier0Winner.result : s2Hit;
       }
+    }
+    if (bestStrictWinner) {
+      return bestStrictWinner.result;
     }
     if (strictTier0Winner) {
       return strictTier0Winner.result;

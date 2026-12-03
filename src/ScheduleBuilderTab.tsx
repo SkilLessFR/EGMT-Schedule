@@ -347,6 +347,8 @@ export default function ScheduleBuilderTab({
 
   // Girlfriend schedule alignment state (exclusively for Alexandru Stoian)
   const gfFileInputRef = useRef<HTMLInputElement>(null);
+  const normalAlignResultRef = useRef<GeneratedScheduleResult | null>(null);
+  const strictRoundRef = useRef<number>(0);
   const [gfSchedule, setGfSchedule] = useState<{
     shiftsByDate: Record<string, ParsedGfShift>;
     fileName: string;
@@ -355,6 +357,22 @@ export default function ScheduleBuilderTab({
   } | null>(null);
   const [isParsingGf, setIsParsingGf] = useState(false);
   const [gfError, setGfError] = useState<string | null>(null);
+  const [gfAlignNote, setGfAlignNote] = useState<string | null>(null);
+
+  const countStoianMatches = useCallback(
+    (res: GeneratedScheduleResult | null, shiftsByDate: Record<string, ParsedGfShift>): number => {
+      if (!res) return 0;
+      const stoianRow = res.rows['Stoian Alexandru-Gabriel'];
+      let matched = 0;
+      for (const { isoDate } of res.dateColumns) {
+        const want = shiftsByDate[isoDate];
+        if (!want) continue;
+        if (shiftKey(stoianRow?.[isoDate] ?? 'OFF') === want) matched++;
+      }
+      return matched;
+    },
+    []
+  );
 
   const preferredSpec = useMemo(() => {
     if (!isAlexandruStoian || !gfSchedule) return undefined;
@@ -1445,6 +1463,9 @@ export default function ScheduleBuilderTab({
                       setGfError(null);
                       try {
                         const parsed = await parseGirlfriendScheduleImage(file, targetYear, targetMonth);
+                        normalAlignResultRef.current = null;
+                        strictRoundRef.current = 0;
+                        setGfAlignNote(null);
                         setGfSchedule({
                           shiftsByDate: parsed.shiftsByDate,
                           fileName: file.name,
@@ -1611,25 +1632,118 @@ export default function ScheduleBuilderTab({
               )}
             </div>
             {gfSchedule && (
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   disabled={isHistorical || isGenerating}
                   onClick={() => {
                     const nextSeed = Math.floor(Math.random() * 999999);
-                    setCurrentSeed(nextSeed);
-                    if (!scheduleGenEnabled) setScheduleGenEnabled(true);
-                    runGeneration(nextSeed, targetYear, targetMonth, excludedEmployees, true);
+                    setIsGenerating(true);
+                    setGfAlignNote(null);
+                    setTimeout(() => {
+                      const norm = countLegalWorkingDaysInMonth(targetMonth, targetYear);
+                      const res = generateBalancedSchedule(roster, targetYear, targetMonth, {
+                        seed: nextSeed,
+                        targetWorkingDays: norm,
+                        excludedEmployees: Array.from(excludedEmployees),
+                        preferredEmployeeSchedule: preferredSpec,
+                        alignmentMode: 'normal'
+                      });
+                      normalAlignResultRef.current = res;
+                      strictRoundRef.current = 0;
+                      setCurrentSeed(nextSeed);
+                      if (!scheduleGenEnabled) setScheduleGenEnabled(true);
+                      setScheduleData(res);
+                      setSelectedCells(new Set());
+                      setBulkFeedback(null);
+                      const mCount = countStoianMatches(res, gfSchedule.shiftsByDate);
+                      setGfAlignNote(`Align Normally: ${mCount} / ${gfMatchedDays.total} days matched.`);
+                      setIsGenerating(false);
+                    }, 20);
                   }}
                   className="rounded-xl bg-pink-500 hover:bg-pink-600 text-white font-semibold px-3 py-1 text-[11px] shadow-sm transition-all cursor-pointer disabled:opacity-50"
                 >
-                  Align &amp; Generate
+                  Align Normally
+                </button>
+                <button
+                  type="button"
+                  disabled={isHistorical || isGenerating}
+                  onClick={() => {
+                    setIsGenerating(true);
+                    setGfAlignNote(null);
+                    setTimeout(() => {
+                      const norm = countLegalWorkingDaysInMonth(targetMonth, targetYear);
+                      const excl = Array.from(excludedEmployees);
+                      if (!normalAlignResultRef.current) {
+                        normalAlignResultRef.current = generateBalancedSchedule(roster, targetYear, targetMonth, {
+                          seed: currentSeed,
+                          targetWorkingDays: norm,
+                          excludedEmployees: excl,
+                          preferredEmployeeSchedule: preferredSpec,
+                          alignmentMode: 'normal'
+                        });
+                      }
+                      const normalRes = normalAlignResultRef.current;
+                      const normalMatches = countStoianMatches(normalRes, gfSchedule.shiftsByDate);
+                      const curMatches = scheduleData
+                        ? countStoianMatches(scheduleData, gfSchedule.shiftsByDate)
+                        : normalMatches;
+
+                      const round = strictRoundRef.current;
+                      strictRoundRef.current = round + 1;
+                      const baseSeed = currentSeed + round * 1009;
+                      let bestStrict: { result: GeneratedScheduleResult; matches: number } | null = null;
+
+                      for (let k = 0; k < 5; k++) {
+                        const trialSeed = baseSeed + k * 7919;
+                        const cand = generateBalancedSchedule(roster, targetYear, targetMonth, {
+                          seed: trialSeed,
+                          targetWorkingDays: norm,
+                          excludedEmployees: excl,
+                          preferredEmployeeSchedule: preferredSpec,
+                          alignmentMode: 'strict',
+                          timeBudgetMs: 900
+                        });
+                        if (!cand.validation.isFullyCompliant) continue;
+                        const m = countStoianMatches(cand, gfSchedule.shiftsByDate);
+                        if (!bestStrict || m > bestStrict.matches) {
+                          bestStrict = { result: cand, matches: m };
+                        }
+                      }
+
+                      if (!scheduleGenEnabled) setScheduleGenEnabled(true);
+                      setSelectedCells(new Set());
+                      setBulkFeedback(null);
+
+                      if (bestStrict && bestStrict.matches > curMatches) {
+                        setCurrentSeed(bestStrict.result.seed);
+                        setScheduleData(bestStrict.result);
+                        setGfAlignNote(
+                          `Align Strictly: increased to ${bestStrict.matches} / ${gfMatchedDays.total} days (Tier ${bestStrict.result.tier ?? 0}).`
+                        );
+                      } else {
+                        setCurrentSeed(normalRes.seed);
+                        setScheduleData(normalRes);
+                        setGfAlignNote(
+                          `No higher match found beyond ${curMatches} / ${gfMatchedDays.total} days — jumped back to Align Normally (${normalMatches} / ${gfMatchedDays.total} days).`
+                        );
+                      }
+                      setIsGenerating(false);
+                    }, 20);
+                  }}
+                  className="rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-semibold px-3 py-1 text-[11px] shadow-sm transition-all cursor-pointer disabled:opacity-50"
+                  title="Search relaxation tiers to strictly increase matched days; jumps back to Align Normally if no higher match is possible"
+                >
+                  Align Strictly
                 </button>
                 <button
                   type="button"
                   onClick={() => {
+                    normalAlignResultRef.current = null;
+                    strictRoundRef.current = 0;
                     setGfSchedule(null);
                     setGfError(null);
+                    setGfAlignNote(null);
                   }}
                   className="rounded-xl border border-zinc-950/10 dark:border-white/10 hover:bg-zinc-950/5 dark:hover:bg-white/10 px-2.5 py-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 cursor-pointer"
                 >
@@ -1642,6 +1756,9 @@ export default function ScheduleBuilderTab({
           {gfError && (
             <p className="text-[12px] text-rose-600 dark:text-rose-400 font-medium">{gfError}</p>
           )}
+          {gfAlignNote && (
+            <p className="text-[11px] text-purple-700 dark:text-purple-300 font-medium">{gfAlignNote}</p>
+          )}
 
           {gfSchedule && scheduleData && (
             <div className="space-y-1">
@@ -1651,25 +1768,11 @@ export default function ScheduleBuilderTab({
                   const gfShift = gfSchedule.shiftsByDate[isoDate] ?? 'OFF';
                   const stoianShift = shiftKey(scheduleData.rows['Stoian Alexandru-Gabriel']?.[isoDate] ?? 'OFF');
                   const isMatch = gfShift === stoianShift;
-                  const cycleOrder: ParsedGfShift[] = ['N', 'M', 'A', 'OFF'];
                   return (
-                    <button
+                    <div
                       key={isoDate}
-                      type="button"
-                      onClick={() => {
-                        const curIdx = cycleOrder.indexOf(gfShift);
-                        const nextShift = cycleOrder[(curIdx + 1) % cycleOrder.length];
-                        setGfSchedule((prev) =>
-                          prev
-                            ? {
-                                ...prev,
-                                shiftsByDate: { ...prev.shiftsByDate, [isoDate]: nextShift }
-                              }
-                            : prev
-                        );
-                      }}
-                      title={`Day ${dayNum}: Hers=${gfShift}, Yours=${stoianShift}. Click to cycle her shift.`}
-                      className={`flex flex-col items-center justify-center min-w-[26px] rounded-lg px-1 py-1 text-[10px] font-mono transition-all cursor-pointer border ${
+                      title={`Day ${dayNum}: Hers=${gfShift}, Yours=${stoianShift}`}
+                      className={`flex flex-col items-center justify-center min-w-[26px] rounded-lg px-1 py-1 text-[10px] font-mono border select-none ${
                         isMatch
                           ? 'ring-2 ring-emerald-500/70 border-emerald-500/50'
                           : 'border-zinc-950/10 dark:border-white/10'
@@ -1677,12 +1780,12 @@ export default function ScheduleBuilderTab({
                     >
                       <span className="text-[9px] opacity-70">{dayNum}</span>
                       <span className="font-bold">{gfShift}</span>
-                    </button>
+                    </div>
                   );
                 })}
               </div>
               <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                Click any day above to adjust her parsed shift (N → M → A → OFF), then click <span className="font-semibold">Align &amp; Generate</span>. Green ring = matches your current shift.
+                Green ring = matches your current shift.
               </p>
             </div>
           )}
