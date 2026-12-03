@@ -63,7 +63,8 @@ export function calculateAbsReadjustments(
   targetYear: number,
   targetMonth: number,
   targetWorkingDays: number,
-  variantSeed: number = 0
+  variantSeed: number = 0,
+  preferredEmployeeSchedule?: { employee: string; shifts: Record<string, string> }
 ): ReadjustmentProposal {
   // Deep clone helper
   const cloneRows = (src: Record<string, Record<string, string>>) => {
@@ -1133,6 +1134,25 @@ export function calculateAbsReadjustments(
       return (cfg.allowNightOver2 && n === 3 ? 5000 : 0) + (cfg.allowCoverageGapMA && (m === 0 || a === 1) ? 15000 : 0);
     };
 
+    const s5PrefEmpIdx = preferredEmployeeSchedule
+      ? rotatingEmployees.indexOf(preferredEmployeeSchedule.employee)
+      : -1;
+    const s5PrefDayBonus: Float64Array | null =
+      s5PrefEmpIdx !== -1 && preferredEmployeeSchedule
+        ? (() => {
+            const arr = new Float64Array(daysCount * 4);
+            const actCodes = ['A', 'M', 'N', 'OFF'] as const;
+            for (let d = 0; d < daysCount; d++) {
+              const target = shiftKey(preferredEmployeeSchedule.shifts[dateColumns[d].isoDate] ?? '');
+              if (!target) continue;
+              for (let a = 0; a < 4; a++) {
+                arr[d * 4 + a] = actCodes[a] === target ? (target === 'OFF' || target === 'N' ? -18 : -14) : 4;
+              }
+            }
+            return arr;
+          })()
+        : null;
+
     // mode: 0 = gentle minimal-edit Phase A1, 1 = deep Stage-3 FastSA Phase A2, 2 = strict minimal-diff Phase B
     const solveGenPath = (
       dag: GenDag,
@@ -1142,7 +1162,8 @@ export function calculateAbsReadjustments(
       dayWeights: Float64Array | null,
       noise: Float64Array | null,
       mode: 0 | 1 | 2,
-      tier: ComplianceTier
+      tier: ComplianceTier,
+      empIdx?: number
     ): number[] => {
       if (dag.maxNodes > dpNextGen.length) {
         dpNextGen = new Float64Array(dag.maxNodes + 64);
@@ -1176,6 +1197,12 @@ export function calculateAbsReadjustments(
             dayCostGen[base + 1] = covPenaltyA(m0 + 1, a0, n0, dw, useSoft, tier) + (noise ? noise[base + 1] : 0);
             dayCostGen[base + 2] = covPenaltyA(m0, a0, n0 + 1, dw, useSoft, tier) + (noise ? noise[base + 2] : 0);
             dayCostGen[base + 3] = covPenaltyA(m0, a0, n0, dw, useSoft, tier) + (noise ? noise[base + 3] : 0);
+          }
+          if (s5PrefDayBonus && empIdx === s5PrefEmpIdx) {
+            dayCostGen[base + 0] += s5PrefDayBonus[base + 0];
+            dayCostGen[base + 1] += s5PrefDayBonus[base + 1];
+            dayCostGen[base + 2] += s5PrefDayBonus[base + 2];
+            dayCostGen[base + 3] += s5PrefDayBonus[base + 3];
           }
         }
       }
@@ -1585,7 +1612,7 @@ export function calculateAbsReadjustments(
             for (let oi = 0; oi < G; oi++) {
               const i = order[oi];
               if (!origPathsValid[i]) {
-                paths[i] = solveGenPath(dags[i], curM, curA, curN, null, null, 0, tier);
+                paths[i] = solveGenPath(dags[i], curM, curA, curN, null, null, 0, tier, i);
                 addGenPath(dags[i], paths[i], 1, curM, curA, curN);
               }
             }
@@ -1598,7 +1625,7 @@ export function calculateAbsReadjustments(
               } else {
                 for (let k = 0; k < gNoise.length; k++) gNoise[k] = genRand() * 8;
               }
-              paths[i] = solveGenPath(dags[i], curM, curA, curN, null, gNoise, 1, tier);
+              paths[i] = solveGenPath(dags[i], curM, curA, curN, null, gNoise, 1, tier, i);
               addGenPath(dags[i], paths[i], 1, curM, curA, curN);
             }
           } else {
@@ -1616,7 +1643,7 @@ export function calculateAbsReadjustments(
               const i = order[oi];
               if (paths[i].length === 0) {
                 for (let k = 0; k < gNoise.length; k++) gNoise[k] = genRand() * (oi < 3 ? 120 : 12);
-                paths[i] = solveGenPath(dags[i], curM, curA, curN, null, gNoise, 0, tier);
+                paths[i] = solveGenPath(dags[i], curM, curA, curN, null, gNoise, 0, tier, i);
                 addGenPath(dags[i], paths[i], 1, curM, curA, curN);
               }
             }
@@ -1631,7 +1658,7 @@ export function calculateAbsReadjustments(
                 const oldP = paths[eIdx];
                 const before = evalGenCov(dags, paths, curM, curA, curN, wArr, mode, tier).weightedTotal;
                 addGenPath(dags[eIdx], oldP, -1, curM, curA, curN);
-                const newP = solveGenPath(dags[eIdx], curM, curA, curN, wArr, null, mode, tier);
+                const newP = solveGenPath(dags[eIdx], curM, curA, curN, wArr, null, mode, tier, eIdx);
                 paths[eIdx] = newP;
                 addGenPath(dags[eIdx], newP, 1, curM, curA, curN);
                 const after = evalGenCov(dags, paths, curM, curA, curN, wArr, mode, tier).weightedTotal;
@@ -1711,7 +1738,7 @@ export function calculateAbsReadjustments(
                 } else {
                   for (let nk = 0; nk < gNoise.length; nk++) gNoise[nk] = genRand() * (2 + noiseAmp * 0.25);
                 }
-                const newP = solveGenPath(dags[eIdx], curM, curA, curN, gDayWeights, gNoise, stepMode, tier);
+                const newP = solveGenPath(dags[eIdx], curM, curA, curN, gDayWeights, gNoise, stepMode, tier, eIdx);
                 paths[eIdx] = newP;
                 addGenPath(dags[eIdx], newP, 1, curM, curA, curN);
               }
@@ -1781,10 +1808,10 @@ export function calculateAbsReadjustments(
                   const s2 = paths[second];
                   addGenPath(dags[first], s1, -1, curM, curA, curN);
                   addGenPath(dags[second], s2, -1, curM, curA, curN);
-                  const n1 = solveGenPath(dags[first], curM, curA, curN, null, null, 2, tier);
+                  const n1 = solveGenPath(dags[first], curM, curA, curN, null, null, 2, tier, first);
                   paths[first] = n1;
                   addGenPath(dags[first], n1, 1, curM, curA, curN);
-                  const n2 = solveGenPath(dags[second], curM, curA, curN, null, null, 2, tier);
+                  const n2 = solveGenPath(dags[second], curM, curA, curN, null, null, 2, tier, second);
                   paths[second] = n2;
                   addGenPath(dags[second], n2, 1, curM, curA, curN);
 

@@ -19,7 +19,8 @@ import {
   Clock,
   X,
   Loader2,
-  MousePointerClick
+  MousePointerClick,
+  Heart
 } from 'lucide-react';
 import type { RosterData } from './types';
 import {
@@ -44,6 +45,7 @@ import {
 import { shiftKey, shiftColors, shiftSolid, initials, GLASS_CARD } from './scheduleUtils';
 import { getTierConfig } from './relaxation';
 import { mergeRosters } from './parser';
+import { parseGirlfriendScheduleImage, type ParsedGfShift } from './gfScheduleParser';
 
 export const RELAXED_CELL_RING_CLASS =
   'border-2 border-dashed border-amber-500 dark:border-amber-400 ring-2 ring-amber-400/40';
@@ -250,6 +252,7 @@ interface ScheduleBuilderTabProps {
   roster: RosterData | null;
   onApplySchedule: (updatedRoster: RosterData, targetMonth: number, targetYear: number) => void;
   initialSchedule?: GeneratedScheduleResult | null;
+  isAlexandruStoian?: boolean;
 }
 
 function getDefaultBuilderMonthYear(roster: RosterData | null): { year: number; month: number } {
@@ -286,7 +289,8 @@ function getDefaultBuilderMonthYear(roster: RosterData | null): { year: number; 
 export default function ScheduleBuilderTab({
   roster,
   onApplySchedule,
-  initialSchedule = null
+  initialSchedule = null,
+  isAlexandruStoian = false
 }: ScheduleBuilderTabProps) {
   // Target month & year state (defaults to initialSchedule, or the next unscheduled month in order)
   const [targetYear, setTargetYear] = useState<number>(() => {
@@ -341,6 +345,40 @@ export default function ScheduleBuilderTab({
   const [isReadjustModalOpen, setIsReadjustModalOpen] = useState(false);
   const [readjustSeed, setReadjustSeed] = useState(0);
 
+  // Girlfriend schedule alignment state (exclusively for Alexandru Stoian)
+  const gfFileInputRef = useRef<HTMLInputElement>(null);
+  const [gfSchedule, setGfSchedule] = useState<{
+    shiftsByDate: Record<string, ParsedGfShift>;
+    fileName: string;
+    confidence: 'high' | 'medium' | 'low';
+    coloredDaysCount: number;
+  } | null>(null);
+  const [isParsingGf, setIsParsingGf] = useState(false);
+  const [gfError, setGfError] = useState<string | null>(null);
+
+  const preferredSpec = useMemo(() => {
+    if (!isAlexandruStoian || !gfSchedule) return undefined;
+    return {
+      employee: 'Stoian Alexandru-Gabriel',
+      shifts: gfSchedule.shiftsByDate
+    };
+  }, [isAlexandruStoian, gfSchedule]);
+
+  const gfMatchedDays = useMemo(() => {
+    if (!gfSchedule || !scheduleData) return { matched: 0, total: 0 };
+    const stoianRow = scheduleData.rows['Stoian Alexandru-Gabriel'];
+    let matched = 0;
+    let total = 0;
+    for (const { isoDate } of scheduleData.dateColumns) {
+      const want = gfSchedule.shiftsByDate[isoDate];
+      if (!want) continue;
+      total++;
+      const got = shiftKey(stoianRow?.[isoDate] ?? 'OFF');
+      if (got === want) matched++;
+    }
+    return { matched, total };
+  }, [gfSchedule, scheduleData]);
+
   const handleOpenReadjustModal = (seed = 0) => {
     if (!scheduleData) return;
     const proposal = calculateAbsReadjustments(
@@ -350,7 +388,8 @@ export default function ScheduleBuilderTab({
       targetYear,
       targetMonth,
       targetWorkingDays,
-      seed
+      seed,
+      preferredSpec
     );
     setReadjustProposal(proposal);
     setReadjustSeed(seed);
@@ -612,7 +651,8 @@ export default function ScheduleBuilderTab({
           const result = generateBalancedSchedule(rosterOverride, y, m, {
             seed: seedValue,
             targetWorkingDays: countLegalWorkingDaysInMonth(m, y),
-            excludedEmployees: Array.from(exclusions)
+            excludedEmployees: Array.from(exclusions),
+            preferredEmployeeSchedule: preferredSpec
           });
           setScheduleData(result);
         }
@@ -621,7 +661,7 @@ export default function ScheduleBuilderTab({
         setIsGenerating(false);
       }, 20);
     },
-    [roster, currentSeed, targetYear, targetMonth, excludedEmployees, scheduleGenEnabled, buildBlankSchedule]
+    [roster, currentSeed, targetYear, targetMonth, excludedEmployees, scheduleGenEnabled, buildBlankSchedule, preferredSpec]
   );
 
   const handleToggleScheduleGen = (enabled: boolean) => {
@@ -744,7 +784,8 @@ export default function ScheduleBuilderTab({
         targetWorkingDays: countLegalWorkingDaysInMonth(targetMonth, targetYear),
         excludedEmployees: Array.from(excludedEmployees),
         minTier: 0,
-        maxTier: maxAllowedTier
+        maxTier: maxAllowedTier,
+        preferredEmployeeSchedule: preferredSpec
       };
       const res = generateBalancedSchedule(roster, targetYear, targetMonth, options);
 
@@ -1388,6 +1429,55 @@ export default function ScheduleBuilderTab({
                   <span>{isTryingStricter ? 'Trying Stricter...' : 'Try stricter variant'}</span>
                 </button>
               )}
+
+              {isAlexandruStoian && !isHistorical && (
+                <>
+                  <input
+                    ref={gfFileInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      setIsParsingGf(true);
+                      setGfError(null);
+                      try {
+                        const parsed = await parseGirlfriendScheduleImage(file, targetYear, targetMonth);
+                        setGfSchedule({
+                          shiftsByDate: parsed.shiftsByDate,
+                          fileName: file.name,
+                          confidence: parsed.confidence,
+                          coloredDaysCount: parsed.coloredDaysCount
+                        });
+                      } catch (err) {
+                        setGfError(err instanceof Error ? err.message : 'Failed to parse schedule image.');
+                      } finally {
+                        setIsParsingGf(false);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={isGenerating || isParsingGf}
+                    onClick={() => gfFileInputRef.current?.click()}
+                    className={`flex items-center gap-1.5 rounded-xl font-semibold px-3.5 py-2 text-[13px] shadow transition-all ${
+                      isGenerating || isParsingGf
+                        ? 'bg-zinc-200 dark:bg-zinc-800 text-zinc-400 dark:text-zinc-500 cursor-not-allowed opacity-60'
+                        : 'bg-pink-500 hover:bg-pink-600 text-white active:scale-98 cursor-pointer'
+                    }`}
+                    title="Upload her monthly calendar screenshot to softly align Stoian Alexandru-Gabriel's shifts and OFF days"
+                  >
+                    {isParsingGf ? (
+                      <Loader2 className="size-4 animate-spin" />
+                    ) : (
+                      <Heart className="size-4" />
+                    )}
+                    <span>{isParsingGf ? 'Reading Image...' : 'Upload Girlfriend Schedule'}</span>
+                  </button>
+                </>
+              )}
             </div>
 
             {/* Readjust Shifts Button (pops up beneath regenerate button when colleagues have ABS) */}
@@ -1492,6 +1582,110 @@ export default function ScheduleBuilderTab({
           >
             <X className="size-3.5" />
           </button>
+        </div>
+      )}
+
+      {/* Girlfriend Schedule Alignment Preview Strip (Alexandru Stoian only) */}
+      {isAlexandruStoian && (gfSchedule || gfError || scheduleData?.alignmentNote) && (
+        <div className={`p-3.5 ${GLASS_CARD} border border-pink-500/30 bg-pink-500/[0.05] dark:bg-pink-500/[0.07] space-y-2.5`}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-[12px]">
+              <Heart className="size-4 text-pink-500 shrink-0" />
+              <span className="font-semibold text-zinc-800 dark:text-zinc-100">
+                Girlfriend Schedule Alignment
+              </span>
+              {gfSchedule && (
+                <>
+                  <span className="text-zinc-500 dark:text-zinc-400">
+                    ({gfSchedule.fileName} · {gfSchedule.confidence} confidence)
+                  </span>
+                  <span className="rounded-full bg-pink-500/15 text-pink-700 dark:text-pink-300 px-2 py-0.5 font-semibold text-[11px]">
+                    {gfMatchedDays.matched} / {gfMatchedDays.total} days matched
+                  </span>
+                </>
+              )}
+              {scheduleData?.alignmentNote && (
+                <span className="rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/25 px-2 py-0.5 font-semibold text-[11px]">
+                  {scheduleData.alignmentNote}
+                </span>
+              )}
+            </div>
+            {gfSchedule && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isHistorical || isGenerating}
+                  onClick={() => {
+                    const nextSeed = Math.floor(Math.random() * 999999);
+                    setCurrentSeed(nextSeed);
+                    if (!scheduleGenEnabled) setScheduleGenEnabled(true);
+                    runGeneration(nextSeed, targetYear, targetMonth, excludedEmployees, true);
+                  }}
+                  className="rounded-xl bg-pink-500 hover:bg-pink-600 text-white font-semibold px-3 py-1 text-[11px] shadow-sm transition-all cursor-pointer disabled:opacity-50"
+                >
+                  Align &amp; Generate
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGfSchedule(null);
+                    setGfError(null);
+                  }}
+                  className="rounded-xl border border-zinc-950/10 dark:border-white/10 hover:bg-zinc-950/5 dark:hover:bg-white/10 px-2.5 py-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 cursor-pointer"
+                >
+                  Clear
+                </button>
+              </div>
+            )}
+          </div>
+
+          {gfError && (
+            <p className="text-[12px] text-rose-600 dark:text-rose-400 font-medium">{gfError}</p>
+          )}
+
+          {gfSchedule && scheduleData && (
+            <div className="space-y-1">
+              <div className="flex items-center gap-1 overflow-x-auto pb-1">
+                {scheduleData.dateColumns.map(({ isoDate, date }) => {
+                  const dayNum = date.getDate();
+                  const gfShift = gfSchedule.shiftsByDate[isoDate] ?? 'OFF';
+                  const stoianShift = shiftKey(scheduleData.rows['Stoian Alexandru-Gabriel']?.[isoDate] ?? 'OFF');
+                  const isMatch = gfShift === stoianShift;
+                  const cycleOrder: ParsedGfShift[] = ['N', 'M', 'A', 'OFF'];
+                  return (
+                    <button
+                      key={isoDate}
+                      type="button"
+                      onClick={() => {
+                        const curIdx = cycleOrder.indexOf(gfShift);
+                        const nextShift = cycleOrder[(curIdx + 1) % cycleOrder.length];
+                        setGfSchedule((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                shiftsByDate: { ...prev.shiftsByDate, [isoDate]: nextShift }
+                              }
+                            : prev
+                        );
+                      }}
+                      title={`Day ${dayNum}: Hers=${gfShift}, Yours=${stoianShift}. Click to cycle her shift.`}
+                      className={`flex flex-col items-center justify-center min-w-[26px] rounded-lg px-1 py-1 text-[10px] font-mono transition-all cursor-pointer border ${
+                        isMatch
+                          ? 'ring-2 ring-emerald-500/70 border-emerald-500/50'
+                          : 'border-zinc-950/10 dark:border-white/10'
+                      } ${shiftColors[gfShift] ?? 'bg-zinc-500/10 text-zinc-500'}`}
+                    >
+                      <span className="text-[9px] opacity-70">{dayNum}</span>
+                      <span className="font-bold">{gfShift}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                Click any day above to adjust her parsed shift (N → M → A → OFF), then click <span className="font-semibold">Align &amp; Generate</span>. Green ring = matches your current shift.
+              </p>
+            </div>
+          )}
         </div>
       )}
 

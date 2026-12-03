@@ -1676,6 +1676,7 @@ export default function App() {
                   >
                     <ScheduleBuilderTab
                       roster={roster}
+                      isAlexandruStoian={isAlexandruStoian}
                       onApplySchedule={async (updatedRoster, targetMonth, targetYear) => {
                         setRoster(updatedRoster);
                         setSwapPreview(null);

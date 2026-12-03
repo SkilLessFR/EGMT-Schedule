@@ -25,6 +25,10 @@ export interface ScheduleBuilderOptions {
   timeBudgetMs?: number;
   minTier?: ComplianceTier;
   maxTier?: ComplianceTier;
+  preferredEmployeeSchedule?: {
+    employee: string;
+    shifts: Record<string, string>;
+  };
 }
 
 export interface DayCoverage {
@@ -116,4 +120,5 @@ export interface GeneratedScheduleResult {
   relaxations?: RelaxationRecord[];
   needsManualReview?: boolean;
   elapsedMs?: number;
+  alignmentNote?: string;
 }

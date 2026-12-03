@@ -11,7 +11,8 @@ export function evaluateOffsetCost(
   targetDaysCount: number,
   day1Anchor?: string | null,
   seed: number = 0,
-  targetWorkingDays?: number
+  targetWorkingDays?: number,
+  preferredShifts?: string[]
 ): number {
   let cost = 0;
   const tLen = template.length;
@@ -173,6 +174,19 @@ export function evaluateOffsetCost(
       cost += 500 * (targetWorkingDays - rawWorkDays);
     } else if (rawWorkDays > targetWorkingDays) {
       cost += 60 * (rawWorkDays - targetWorkingDays);
+    }
+  }
+
+  // 7. Soft preference alignment against a partner/reference schedule (never overrides hard rules)
+  if (preferredShifts && preferredShifts.length === targetDaysCount) {
+    for (let d = 0; d < targetDaysCount; d++) {
+      const target = preferredShifts[d];
+      if (!target) continue;
+      if (slotShifts[d] === target) {
+        cost -= target === 'OFF' || target === 'N' ? 220 : 180;
+      } else {
+        cost += 40;
+      }
     }
   }
 
