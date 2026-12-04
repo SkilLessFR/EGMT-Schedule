@@ -349,6 +349,7 @@ export default function ScheduleBuilderTab({
   const gfFileInputRef = useRef<HTMLInputElement>(null);
   const normalAlignResultRef = useRef<GeneratedScheduleResult | null>(null);
   const strictRoundRef = useRef<number>(0);
+  const deepAlignAbortRef = useRef(false);
   const [gfSchedule, setGfSchedule] = useState<{
     shiftsByDate: Record<string, ParsedGfShift>;
     fileName: string;
@@ -356,6 +357,7 @@ export default function ScheduleBuilderTab({
     coloredDaysCount: number;
   } | null>(null);
   const [isParsingGf, setIsParsingGf] = useState(false);
+  const [isDeepAligning, setIsDeepAligning] = useState(false);
   const [gfError, setGfError] = useState<string | null>(null);
   const [gfAlignNote, setGfAlignNote] = useState<string | null>(null);
 
@@ -741,10 +743,164 @@ export default function ScheduleBuilderTab({
   };
 
   useEffect(() => {
+    deepAlignAbortRef.current = true;
     normalAlignResultRef.current = null;
     strictRoundRef.current = 0;
     setGfAlignNote(null);
   }, [targetYear, targetMonth, roster]);
+
+  useEffect(() => {
+    return () => {
+      deepAlignAbortRef.current = true;
+    };
+  }, []);
+
+  const handleDeepAlign = async () => {
+    if (!gfSchedule || isHistorical || isGenerating) return;
+    const effectiveRoster = buildEffectiveRosterWithLeaves();
+    const norm = countLegalWorkingDaysInMonth(targetMonth, targetYear);
+    const excl = Array.from(excludedEmployees);
+    const shifts = gfSchedule.shiftsByDate;
+    const spec = preferredSpec;
+    const y = targetYear;
+    const m = targetMonth;
+
+    deepAlignAbortRef.current = false;
+    setIsGenerating(true);
+    setIsDeepAligning(true);
+    setGfAlignNote('Thinking deeply (0 / 18)...');
+
+    interface DeepBest {
+      result: GeneratedScheduleResult;
+      matches: number;
+      relax: number;
+      tier: ComplianceTier;
+    }
+
+    let best: DeepBest | null = null;
+    if (
+      scheduleData &&
+      scheduleGenEnabled &&
+      !isHistorical &&
+      scheduleData.year === y &&
+      scheduleData.month === m &&
+      scheduleData.validation.isFullyCompliant
+    ) {
+      best = {
+        result: scheduleData,
+        matches: countStoianMatches(scheduleData, shifts),
+        relax: scheduleData.relaxations?.length ?? 0,
+        tier: scheduleData.tier ?? 0
+      };
+    }
+
+    const isBetterDeep = (cand: GeneratedScheduleResult, cur: DeepBest | null): boolean => {
+      const mCnt = countStoianMatches(cand, shifts);
+      const rCnt = cand.relaxations?.length ?? 0;
+      const tVal = cand.tier ?? 0;
+      if (!cur) return true;
+      if (mCnt !== cur.matches) return mCnt > cur.matches;
+      if (rCnt !== cur.relax) return rCnt < cur.relax;
+      return tVal < cur.tier;
+    };
+
+    const totalTrials = 18;
+    const baseSeed = Math.floor(Math.random() * 900000) + 1000;
+    let knownCeiling: number | null =
+      best?.result.maxAlignedDays !== undefined ? best.result.maxAlignedDays : null;
+
+    for (let idx = 0; idx < totalTrials; idx++) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 16));
+      if (deepAlignAbortRef.current) break;
+
+      let minTier: ComplianceTier = 0;
+      let maxTier: ComplianceTier = 0;
+      let budget = 900;
+      if (idx < 4) {
+        minTier = 0;
+        maxTier = 0;
+        budget = 900;
+      } else if (idx < 9) {
+        minTier = 1;
+        maxTier = 1;
+        budget = 1000;
+      } else if (idx < 15) {
+        minTier = 1;
+        maxTier = 2;
+        budget = 1000;
+      } else if (knownCeiling !== null && best && best.matches >= knownCeiling) {
+        minTier = 1;
+        maxTier = Math.max(1, best.tier) as ComplianceTier;
+        budget = 1100;
+      } else {
+        minTier = 0;
+        maxTier = 3;
+        budget = 1100;
+      }
+
+      const cand = generateBalancedSchedule(effectiveRoster, y, m, {
+        seed: baseSeed + idx * 7919 + 31,
+        targetWorkingDays: norm,
+        excludedEmployees: excl,
+        preferredEmployeeSchedule: spec,
+        alignmentMode: 'deep',
+        minTier,
+        maxTier,
+        timeBudgetMs: budget
+      });
+
+      if (cand.maxAlignedDays !== undefined) {
+        knownCeiling = cand.maxAlignedDays;
+      }
+
+      if (cand.validation.isFullyCompliant && isBetterDeep(cand, best)) {
+        best = {
+          result: cand,
+          matches: countStoianMatches(cand, shifts),
+          relax: cand.relaxations?.length ?? 0,
+          tier: cand.tier ?? 0
+        };
+        if (!scheduleGenEnabled) setScheduleGenEnabled(true);
+        setScheduleData(cand);
+        setCurrentSeed(cand.seed);
+      }
+
+      if (best) {
+        const totDays = countGfTotalDays(best.result, shifts);
+        setGfAlignNote(
+          `Thinking deeply (${idx + 1} / ${totalTrials}) · Best so far: ${best.matches} / ${totDays} days · Tier ${best.tier} · ${best.relax} relaxation${best.relax === 1 ? '' : 's'}`
+        );
+      } else {
+        setGfAlignNote(`Thinking deeply (${idx + 1} / ${totalTrials})...`);
+      }
+
+      if (knownCeiling !== null && best && best.matches >= knownCeiling && best.relax === 0) {
+        break;
+      }
+    }
+
+    const wasAborted = deepAlignAbortRef.current;
+    deepAlignAbortRef.current = false;
+    setSelectedCells(new Set());
+    setBulkFeedback(null);
+
+    if (best) {
+      if (!normalAlignResultRef.current) {
+        normalAlignResultRef.current = best.result;
+      }
+      const totDays = countGfTotalDays(best.result, shifts);
+      const ceilSuffix = knownCeiling !== null ? ` (ceiling ${knownCeiling}/${totDays})` : '';
+      const statusPrefix = wasAborted ? 'Deep Align (stopped)' : 'Deep Align (complete)';
+      setGfAlignNote(
+        `${statusPrefix}: ${best.matches} / ${totDays} days${ceilSuffix} · Tier ${best.tier} · ${best.relax} relaxation${best.relax === 1 ? '' : 's'}.`
+      );
+    } else {
+      setGfAlignNote('Deep Align could not find a fully compliant schedule.');
+    }
+
+    setIsDeepAligning(false);
+    setIsGenerating(false);
+  };
 
   useEffect(() => {
     if (skipInitialGenerationRef.current) {
@@ -1807,6 +1963,30 @@ export default function ScheduleBuilderTab({
                 >
                   Align Strictly
                 </button>
+                {!isDeepAligning ? (
+                  <button
+                    type="button"
+                    disabled={isHistorical || isGenerating}
+                    onClick={handleDeepAlign}
+                    className="flex items-center gap-1 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white font-semibold px-3 py-1 text-[11px] shadow-sm transition-all cursor-pointer disabled:opacity-50"
+                    title="Think extensively across seeds and tiers to maximize aligned days with the fewest relaxations"
+                  >
+                    <Sparkles className="size-3" />
+                    <span>Deep Align</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      deepAlignAbortRef.current = true;
+                    }}
+                    className="flex items-center gap-1 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold px-3 py-1 text-[11px] shadow-sm transition-all cursor-pointer"
+                    title="Stop searching early and keep the best schedule found so far"
+                  >
+                    <Loader2 className="size-3 animate-spin" />
+                    <span>Stop &amp; Keep Best</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {

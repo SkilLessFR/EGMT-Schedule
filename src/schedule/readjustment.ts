@@ -65,7 +65,7 @@ export function calculateAbsReadjustments(
   targetWorkingDays: number,
   variantSeed: number = 0,
   preferredEmployeeSchedule?: { employee: string; shifts: Record<string, string> },
-  alignmentMode: 'normal' | 'strict' = 'normal'
+  alignmentMode: 'normal' | 'strict' | 'deep' = 'normal'
 ): ReadjustmentProposal {
   // Deep clone helper
   const cloneRows = (src: Record<string, Record<string, string>>) => {
@@ -1138,7 +1138,8 @@ export function calculateAbsReadjustments(
     const s5PrefEmpIdx = preferredEmployeeSchedule
       ? rotatingEmployees.indexOf(preferredEmployeeSchedule.employee)
       : -1;
-    const isGenStrictAlign = s5PrefEmpIdx !== -1 && alignmentMode === 'strict';
+    const isGenDeepAlign = s5PrefEmpIdx !== -1 && alignmentMode === 'deep';
+    const isGenStrictAlign = s5PrefEmpIdx !== -1 && (alignmentMode === 'strict' || isGenDeepAlign);
     const s5PrefArr: string[] =
       s5PrefEmpIdx !== -1 && preferredEmployeeSchedule
         ? dateColumns.map(({ isoDate }) => shiftKey(preferredEmployeeSchedule.shifts[isoDate] ?? ''))
@@ -1565,6 +1566,7 @@ export function calculateAbsReadjustments(
       tier: ComplianceTier;
       relaxations: RelaxationRecord[];
       matches: number;
+      relaxCount: number;
     } | null = null;
 
     for (let ti = 0; ti < absTiers.length; ti++) {
@@ -1589,11 +1591,12 @@ export function calculateAbsReadjustments(
       let tierBestRelaxations: RelaxationRecord[] = [];
       let tierBestDiffCost = Infinity;
       let tierBestMatches = -1;
+      let tierBestRelaxCount = Infinity;
       let tierCompliantRestarts = 0;
 
       for (const lockMode of lockModes) {
         if (performance.now() >= tierDeadlineMs) break;
-        if (tierBestValidation?.totalViolations === 0 && (!isGenStrictAlign || tierCompliantRestarts >= 3)) break;
+        if (tierBestValidation?.totalViolations === 0 && (!isGenStrictAlign || tierCompliantRestarts >= (isGenDeepAlign ? 5 : 3))) break;
 
         let fallbackToNoneCount = 0;
         const dags: GenDag[] = solverEmps.map((emp, eIdx) => {
@@ -1920,10 +1923,16 @@ export function calculateAbsReadjustments(
             !tierBestValidation ||
             candidateRep.totalViolations < tierBestValidation.totalViolations ||
             (candidateRep.totalViolations === tierBestValidation.totalViolations &&
-              (isGenStrictAlign
+              (isGenDeepAlign
                 ? candMatches > tierBestMatches ||
-                  (candMatches === tierBestMatches && finalEval.editPenB < tierBestDiffCost)
-                : finalEval.editPenB < tierBestDiffCost));
+                  (candMatches === tierBestMatches && candRelax.length < tierBestRelaxCount) ||
+                  (candMatches === tierBestMatches &&
+                    candRelax.length === tierBestRelaxCount &&
+                    finalEval.editPenB < tierBestDiffCost)
+                : isGenStrictAlign
+                  ? candMatches > tierBestMatches ||
+                    (candMatches === tierBestMatches && finalEval.editPenB < tierBestDiffCost)
+                  : finalEval.editPenB < tierBestDiffCost));
 
           if (isBetterInTier) {
             tierBestRows = candidateRows;
@@ -1931,6 +1940,7 @@ export function calculateAbsReadjustments(
             tierBestRelaxations = candRelax;
             tierBestDiffCost = finalEval.editPenB;
             tierBestMatches = candMatches;
+            tierBestRelaxCount = candRelax.length;
           }
 
           const hardRep = tier === 3
@@ -1963,23 +1973,30 @@ export function calculateAbsReadjustments(
             bestRepairedDiffCost = finalEval.editPenB;
           }
 
-          if (candidateRep.totalViolations === 0 && (!isGenStrictAlign || tierCompliantRestarts >= 3)) break;
+          if (candidateRep.totalViolations === 0 && (!isGenStrictAlign || tierCompliantRestarts >= (isGenDeepAlign ? 5 : 3))) break;
         }
       }
 
       if (tierBestRows && tierBestValidation && tierBestValidation.totalViolations === 0) {
         if (isGenStrictAlign) {
-          if (
-            !bestStrictGen ||
-            tierBestMatches > bestStrictGen.matches ||
-            (tierBestMatches === bestStrictGen.matches && tier < bestStrictGen.tier)
-          ) {
+          const isBetterGenStrict = isGenDeepAlign
+            ? !bestStrictGen ||
+              tierBestMatches > bestStrictGen.matches ||
+              (tierBestMatches === bestStrictGen.matches && tierBestRelaxCount < bestStrictGen.relaxCount) ||
+              (tierBestMatches === bestStrictGen.matches &&
+                tierBestRelaxCount === bestStrictGen.relaxCount &&
+                tier < bestStrictGen.tier)
+            : !bestStrictGen ||
+              tierBestMatches > bestStrictGen.matches ||
+              (tierBestMatches === bestStrictGen.matches && tier < bestStrictGen.tier);
+          if (isBetterGenStrict) {
             bestStrictGen = {
               rows: tierBestRows,
               validation: tierBestValidation,
               tier,
               relaxations: tierBestRelaxations,
-              matches: tierBestMatches
+              matches: tierBestMatches,
+              relaxCount: tierBestRelaxCount
             };
           }
         } else {

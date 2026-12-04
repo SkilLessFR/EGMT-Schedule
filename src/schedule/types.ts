@@ -29,7 +29,7 @@ export interface ScheduleBuilderOptions {
     employee: string;
     shifts: Record<string, string>;
   };
-  alignmentMode?: 'normal' | 'strict';
+  alignmentMode?: 'normal' | 'strict' | 'deep';
   minAlignedDays?: number;
 }
 
@@ -123,4 +123,5 @@ export interface GeneratedScheduleResult {
   needsManualReview?: boolean;
   elapsedMs?: number;
   alignmentNote?: string;
+  maxAlignedDays?: number;
 }

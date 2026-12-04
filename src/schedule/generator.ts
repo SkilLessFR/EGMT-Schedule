@@ -562,7 +562,8 @@ export function generateBalancedSchedule(
   const prefSpec = options.preferredEmployeeSchedule;
   const prefEmpName = prefSpec?.employee ?? '';
   const prefEmpIdx = prefEmpName ? rotatingEmployees.indexOf(prefEmpName) : -1;
-  const isStrictAlign = prefEmpIdx !== -1 && options.alignmentMode === 'strict';
+  const isDeepAlign = prefEmpIdx !== -1 && options.alignmentMode === 'deep';
+  const isStrictAlign = prefEmpIdx !== -1 && (options.alignmentMode === 'strict' || isDeepAlign);
   const stage2DeadlineMs =
     startTimeMs +
     Math.min(isStrictAlign ? 80 : 250, Math.floor(timeBudgetMs * (isStrictAlign ? 0.08 : 0.15)));
@@ -1098,7 +1099,8 @@ export function generateBalancedSchedule(
       dayWeights: Float64Array | null,
       noise: Float64Array | null,
       tier: ComplianceTier,
-      empIdx?: number
+      empIdx?: number,
+      preferMinRelax: boolean = false
     ): number[] => {
       if (dag.maxNodes > dpNextBuf.length) {
         dpNextBuf = new Float64Array(dag.maxNodes + 64);
@@ -1111,17 +1113,24 @@ export function generateBalancedSchedule(
         const n0 = otherN[d];
         const dw = dayWeights ? dayWeights[d] : 1;
         const base = d * 4;
+        const rGapA = preferMinRelax && tier === 3 && (m0 === 0 || a0 + 1 < 2) ? 500 : 0;
+        const rGapM = preferMinRelax && tier === 3 && a0 < 2 ? 500 : 0;
+        const rGapN =
+          (preferMinRelax && tier >= 2 && n0 + 1 >= 3 ? 350 : 0) +
+          (preferMinRelax && tier === 3 && (m0 === 0 || a0 < 2) ? 500 : 0);
+        const rGapOff = preferMinRelax && tier === 3 && (m0 === 0 || a0 < 2) ? 500 : 0;
         dayCostScratch[base + 0] =
-          tierCovPenalty(m0, a0 + 1, n0, dw, tier) + (noise ? noise[base + 0] : 0) + (usePref ? prefDayBonus[base + 0] : 0);
+          tierCovPenalty(m0, a0 + 1, n0, dw, tier) + (noise ? noise[base + 0] : 0) + (usePref ? prefDayBonus[base + 0] : 0) + rGapA;
         dayCostScratch[base + 1] =
-          tierCovPenalty(m0 + 1, a0, n0, dw, tier) + (noise ? noise[base + 1] : 0) + (usePref ? prefDayBonus[base + 1] : 0);
+          tierCovPenalty(m0 + 1, a0, n0, dw, tier) + (noise ? noise[base + 1] : 0) + (usePref ? prefDayBonus[base + 1] : 0) + rGapM;
         dayCostScratch[base + 2] =
-          tierCovPenalty(m0, a0, n0 + 1, dw, tier) + (noise ? noise[base + 2] : 0) + (usePref ? prefDayBonus[base + 2] : 0);
+          tierCovPenalty(m0, a0, n0 + 1, dw, tier) + (noise ? noise[base + 2] : 0) + (usePref ? prefDayBonus[base + 2] : 0) + rGapN;
         dayCostScratch[base + 3] =
-          tierCovPenalty(m0, a0, n0, dw, tier) + (noise ? noise[base + 3] : 0) + (usePref ? prefDayBonus[base + 3] : 0);
+          tierCovPenalty(m0, a0, n0, dw, tier) + (noise ? noise[base + 3] : 0) + (usePref ? prefDayBonus[base + 3] : 0) + rGapOff;
       }
 
       const { layers, cAct: dpChoicesAct, cNext: dpChoicesNext } = dag;
+      const edgePenScale = preferMinRelax ? 30 : 1;
 
       for (let d = daysCount - 1; d >= 0; d--) {
         const layer = layers[d];
@@ -1146,7 +1155,7 @@ export function generateBalancedSchedule(
             const act = edge.act;
             const actCost = act === 0 ? c0 : act === 1 ? c1 : act === 2 ? c2 : c3;
             const vCost = isLast ? 0 : dpNextBuf[edge.nextNode];
-            const val = actCost + edge.pen + vCost;
+            const val = actCost + edge.pen * edgePenScale + vCost;
             if (val < bestVal) {
               bestVal = val;
               bestA = act;
@@ -1563,6 +1572,112 @@ export function generateBalancedSchedule(
       }
     };
 
+    const calcPathEdgePen = (dag: EmpDag, path: number[]): number => {
+      let penSum = 0;
+      let u = 0;
+      for (let d = 0; d < daysCount; d++) {
+        const edges = dag.layers[d][u];
+        const act = path[d];
+        let nextU = u;
+        for (let ei = 0; ei < edges.length; ei++) {
+          if (edges[ei].act === act) {
+            penSum += edges[ei].pen;
+            nextU = edges[ei].nextNode;
+            break;
+          }
+        }
+        u = nextU;
+      }
+      return penSum;
+    };
+
+    const calcTeamRelaxObj = (
+      dags: EmpDag[],
+      paths: number[][],
+      curM: Int32Array,
+      curA: Int32Array,
+      curN: Int32Array,
+      tier: ComplianceTier
+    ): { hard: number; obj: number } => {
+      const cov = evalCovWeighted(curM, curA, curN, null, tier);
+      let penObj = 0;
+      for (let i = 0; i < R; i++) {
+        penObj += calcPathEdgePen(dags[i], paths[i]) * 30;
+      }
+      let extraSoft = 0;
+      for (let d = 0; d < daysCount; d++) {
+        if (curN[d] >= 3) extraSoft += 350;
+        if (tier === 3 && (curM[d] === 0 || curA[d] + fixedAfternoonCoverage[d] < 2)) {
+          extraSoft += 500;
+        }
+      }
+      return { hard: cov.hard, obj: cov.total + penObj + extraSoft };
+    };
+
+    const minimizeRelaxationsForColleagues = (
+      dags: EmpDag[],
+      paths: number[][],
+      curM: Int32Array,
+      curA: Int32Array,
+      curN: Int32Array,
+      tier: ComplianceTier
+    ): void => {
+      if (!isDeepAlign || tier === 0) return;
+      if (evalCovWeighted(curM, curA, curN, null, tier).hard > 0) return;
+
+      for (let sweep = 0; sweep < 3; sweep++) {
+        let changed = false;
+        for (let eIdx = 0; eIdx < R; eIdx++) {
+          if (eIdx === prefEmpIdx) continue;
+          const oldP = paths[eIdx];
+          const before = calcTeamRelaxObj(dags, paths, curM, curA, curN, tier);
+          addPath(oldP, -1, curM, curA, curN);
+          const newP = solveBestPath(dags[eIdx], curM, curA, curN, null, null, tier, eIdx, true);
+          paths[eIdx] = newP;
+          addPath(newP, 1, curM, curA, curN);
+          const after = calcTeamRelaxObj(dags, paths, curM, curA, curN, tier);
+          if (after.hard === 0 && after.obj < before.obj) {
+            changed = true;
+          } else {
+            addPath(newP, -1, curM, curA, curN);
+            paths[eIdx] = oldP;
+            addPath(oldP, 1, curM, curA, curN);
+          }
+        }
+        if (!changed) break;
+      }
+
+      for (let i = 0; i < R; i++) {
+        if (i === prefEmpIdx) continue;
+        if (calcPathEdgePen(dags[i], paths[i]) === 0) continue;
+        for (let j = 0; j < R; j++) {
+          if (j === prefEmpIdx || j === i) continue;
+          const oldI = paths[i];
+          const oldJ = paths[j];
+          const before = calcTeamRelaxObj(dags, paths, curM, curA, curN, tier);
+          addPath(oldI, -1, curM, curA, curN);
+          addPath(oldJ, -1, curM, curA, curN);
+          const newI = solveBestPath(dags[i], curM, curA, curN, null, null, tier, i, true);
+          paths[i] = newI;
+          addPath(newI, 1, curM, curA, curN);
+          const newJ = solveBestPath(dags[j], curM, curA, curN, null, null, tier, j, true);
+          paths[j] = newJ;
+          addPath(newJ, 1, curM, curA, curN);
+          const after = calcTeamRelaxObj(dags, paths, curM, curA, curN, tier);
+          if (after.hard === 0 && after.obj < before.obj) {
+            break;
+          } else {
+            addPath(newI, -1, curM, curA, curN);
+            addPath(newJ, -1, curM, curA, curN);
+            paths[i] = oldI;
+            paths[j] = oldJ;
+            addPath(oldI, 1, curM, curA, curN);
+            addPath(oldJ, 1, curM, curA, curN);
+          }
+        }
+      }
+    };
+
     let maxPossibleDagMatches = daysCount;
     if (prefEmpIdx !== -1) {
       const topTier = activeTiers[activeTiers.length - 1];
@@ -1583,13 +1698,18 @@ export function generateBalancedSchedule(
     }
 
     let strictTier0Winner: { result: GeneratedScheduleResult; matches: number } | null = null;
-    let bestStrictWinner: { result: GeneratedScheduleResult; matches: number; tier: ComplianceTier } | null = null;
+    let bestStrictWinner: {
+      result: GeneratedScheduleResult;
+      matches: number;
+      tier: ComplianceTier;
+      relaxCount: number;
+    } | null = null;
     let skipStage3ForCeiling = false;
     if (isStrictAlign && options.minAlignedDays !== undefined && maxPossibleDagMatches < options.minAlignedDays) {
       skipStage3ForCeiling = true;
       for (const t of activeTiers) {
         const s2Hit = tryStage2AtTier(t);
-        if (s2Hit) return s2Hit;
+        if (s2Hit) return { ...s2Hit, maxAlignedDays: maxPossibleDagMatches };
       }
     }
 
@@ -1644,9 +1764,10 @@ export function generateBalancedSchedule(
           ? solveIdealPrefPath(dags[prefEmpIdx])
           : null;
       const tierDagMaxMatches = tierStoianIdeal ? countPathMatches(tierStoianIdeal) : 0;
-      const numRestarts = isStrictAlign ? 8 : (tier === 0 ? 6 : tier === 1 ? 6 : 10);
+      const numRestarts = isDeepAlign ? 10 : isStrictAlign ? 8 : (tier === 0 ? 6 : tier === 1 ? 6 : 10);
       let compliantRestarts = 0;
       let tierBestMatches = -1;
+      let tierBestRelaxCount = Infinity;
       let tierBestWinner: {
         rows: Record<string, Record<string, string>>;
         report: ScheduleValidationReport;
@@ -1672,15 +1793,18 @@ export function generateBalancedSchedule(
           const s2Safe = isMonthEndHandoffSafe(stage2BestRows);
           const s2Matches = prefEmpIdx !== -1 ? countMatchedDays(stage2BestRows) : 0;
           tierBestMatches = s2Matches;
+          tierBestRelaxCount = s2Relax.length;
           tierBestWinner = {
             rows: stage2BestRows,
             report: s2Rep,
             relaxations: s2Relax,
             handoffSafe: s2Safe,
             seed: stage2BestSeed,
-            score: isStrictAlign
-              ? -s2Matches * 100000 + (s2Safe ? 0 : 10000) + s2Relax.length * 10
-              : (s2Safe ? 0 : 10000) + s2Relax.length * 10 - s2Matches * 100
+            score: isDeepAlign
+              ? -s2Matches * 1000000 + s2Relax.length * 1000 + (s2Safe ? 0 : 100)
+              : isStrictAlign
+                ? -s2Matches * 100000 + (s2Safe ? 0 : 10000) + s2Relax.length * 10
+                : (s2Safe ? 0 : 10000) + s2Relax.length * 10 - s2Matches * 100
           };
           if (s2Safe && prefEmpIdx === -1) {
             return {
@@ -1710,6 +1834,8 @@ export function generateBalancedSchedule(
         } else if (!isStrictAlign) {
           if (tierBestWinner?.handoffSafe && compliantRestarts >= 3) break;
           if (tierBestWinner && compliantRestarts >= 4) break;
+        } else if (isDeepAlign) {
+          if (tierBestWinner?.handoffSafe && tierBestMatches >= tierDagMaxMatches && tierBestRelaxCount === 0) break;
         } else {
           if (tierBestWinner?.handoffSafe && tierBestMatches >= tierDagMaxMatches) break;
         }
@@ -1941,6 +2067,9 @@ export function generateBalancedSchedule(
         }
         if (prefEmpIdx !== -1 && evalCovWeighted(curM, curA, curN, null, tier).hard === 0) {
           polishAlignmentPairs(dags, paths, curM, curA, curN, tier);
+          if (isDeepAlign && tier > 0) {
+            minimizeRelaxationsForColleagues(dags, paths, curM, curA, curN, tier);
+          }
         }
 
         const candidateRows = buildRowsFromPaths(paths);
@@ -1966,11 +2095,14 @@ export function generateBalancedSchedule(
         if (testReport.isFullyCompliant) {
           compliantRestarts++;
           const candMatches = prefEmpIdx !== -1 ? countMatchedDays(candidateRows) : 0;
-          const wScore = isStrictAlign
-            ? -candMatches * 100000 + (curHandoffSafe ? 0 : 10000) + candRelax.length * 10
-            : (curHandoffSafe ? 0 : 10000) + candRelax.length * 10 - candMatches * 100;
+          const wScore = isDeepAlign
+            ? -candMatches * 1000000 + candRelax.length * 1000 + (curHandoffSafe ? 0 : 100)
+            : isStrictAlign
+              ? -candMatches * 100000 + (curHandoffSafe ? 0 : 10000) + candRelax.length * 10
+              : (curHandoffSafe ? 0 : 10000) + candRelax.length * 10 - candMatches * 100;
           if (!tierBestWinner || wScore < tierBestWinner.score) {
-            tierBestMatches = Math.max(tierBestMatches, candMatches);
+            tierBestMatches = candMatches;
+            tierBestRelaxCount = candRelax.length;
             tierBestWinner = {
               rows: candidateRows,
               report: testReport,
@@ -1983,7 +2115,8 @@ export function generateBalancedSchedule(
               curHandoffSafe &&
               (prefEmpIdx === -1 ||
                 (!isStrictAlign && compliantRestarts >= 3) ||
-                (isStrictAlign && tierBestMatches >= tierDagMaxMatches))
+                (isDeepAlign && tierBestMatches >= tierDagMaxMatches && tierBestRelaxCount === 0) ||
+                (!isDeepAlign && isStrictAlign && tierBestMatches >= tierDagMaxMatches))
             ) {
               break;
             }
@@ -2009,26 +2142,46 @@ export function generateBalancedSchedule(
           tier,
           relaxations: tierBestWinner.relaxations,
           needsManualReview: false,
-          elapsedMs: Math.round(performance.now() - startTimeMs)
+          elapsedMs: Math.round(performance.now() - startTimeMs),
+          maxAlignedDays: prefEmpIdx !== -1 ? maxPossibleDagMatches : undefined
         };
         if (prefEmpIdx === -1) return tierResult;
         const tierMatches = countMatchedDays(tierBestWinner.rows);
+        const tierRelaxCount = tierBestWinner.relaxations.length;
         if (isStrictAlign) {
-          if (
-            !bestStrictWinner ||
-            tierMatches > bestStrictWinner.matches ||
-            (tierMatches === bestStrictWinner.matches && tier < bestStrictWinner.tier)
-          ) {
+          const isBetterStrict = isDeepAlign
+            ? !bestStrictWinner ||
+              tierMatches > bestStrictWinner.matches ||
+              (tierMatches === bestStrictWinner.matches && tierRelaxCount < bestStrictWinner.relaxCount) ||
+              (tierMatches === bestStrictWinner.matches &&
+                tierRelaxCount === bestStrictWinner.relaxCount &&
+                tier < bestStrictWinner.tier)
+            : !bestStrictWinner ||
+              tierMatches > bestStrictWinner.matches ||
+              (tierMatches === bestStrictWinner.matches && tier < bestStrictWinner.tier);
+          if (isBetterStrict) {
             bestStrictWinner = {
               result:
                 tier > 0
-                  ? { ...tierResult, alignmentNote: `Strict Tier ${tier} alignment (${tierMatches} matched days)` }
+                  ? {
+                      ...tierResult,
+                      alignmentNote: isDeepAlign
+                        ? `Deep Align (Tier ${tier} · ${tierRelaxCount} relaxation${tierRelaxCount === 1 ? '' : 's'})`
+                        : `Strict Tier ${tier} alignment (${tierMatches} matched days)`
+                    }
                   : tierResult,
               matches: tierMatches,
-              tier
+              tier,
+              relaxCount: tierRelaxCount
             };
           }
-          if (bestStrictWinner.matches >= maxPossibleDagMatches) break;
+          if (
+            isDeepAlign
+              ? bestStrictWinner && bestStrictWinner.matches >= maxPossibleDagMatches && bestStrictWinner.relaxCount === 0
+              : bestStrictWinner && bestStrictWinner.matches >= maxPossibleDagMatches
+          ) {
+            break;
+          }
           continue;
         }
         if (tier === 0) {
@@ -2050,31 +2203,52 @@ export function generateBalancedSchedule(
 
       const s2Hit = tryStage2AtTier(tier);
       if (s2Hit) {
-        if (prefEmpIdx === -1) return s2Hit;
-        const s2Matches = countMatchedDays(s2Hit.rows);
+        const s2Out: GeneratedScheduleResult =
+          prefEmpIdx !== -1 ? { ...s2Hit, maxAlignedDays: maxPossibleDagMatches } : s2Hit;
+        if (prefEmpIdx === -1) return s2Out;
+        const s2Matches = countMatchedDays(s2Out.rows);
+        const s2RelaxCount = s2Out.relaxations?.length ?? 0;
         if (isStrictAlign) {
-          if (
-            !bestStrictWinner ||
-            s2Matches > bestStrictWinner.matches ||
-            (s2Matches === bestStrictWinner.matches && tier < bestStrictWinner.tier)
-          ) {
+          const isBetterStrict = isDeepAlign
+            ? !bestStrictWinner ||
+              s2Matches > bestStrictWinner.matches ||
+              (s2Matches === bestStrictWinner.matches && s2RelaxCount < bestStrictWinner.relaxCount) ||
+              (s2Matches === bestStrictWinner.matches &&
+                s2RelaxCount === bestStrictWinner.relaxCount &&
+                tier < bestStrictWinner.tier)
+            : !bestStrictWinner ||
+              s2Matches > bestStrictWinner.matches ||
+              (s2Matches === bestStrictWinner.matches && tier < bestStrictWinner.tier);
+          if (isBetterStrict) {
             bestStrictWinner = {
               result:
                 tier > 0
-                  ? { ...s2Hit, alignmentNote: `Strict Tier ${tier} alignment (${s2Matches} matched days)` }
-                  : s2Hit,
+                  ? {
+                      ...s2Out,
+                      alignmentNote: isDeepAlign
+                        ? `Deep Align (Tier ${tier} · ${s2RelaxCount} relaxation${s2RelaxCount === 1 ? '' : 's'})`
+                        : `Strict Tier ${tier} alignment (${s2Matches} matched days)`
+                    }
+                  : s2Out,
               matches: s2Matches,
-              tier
+              tier,
+              relaxCount: s2RelaxCount
             };
           }
-          if (bestStrictWinner.matches >= maxPossibleDagMatches) break;
+          if (
+            isDeepAlign
+              ? bestStrictWinner && bestStrictWinner.matches >= maxPossibleDagMatches && bestStrictWinner.relaxCount === 0
+              : bestStrictWinner && bestStrictWinner.matches >= maxPossibleDagMatches
+          ) {
+            break;
+          }
           continue;
         }
         if (tier === 0) {
-          strictTier0Winner = { result: s2Hit, matches: s2Matches };
+          strictTier0Winner = { result: s2Out, matches: s2Matches };
           continue;
         }
-        return strictTier0Winner ? strictTier0Winner.result : s2Hit;
+        return strictTier0Winner ? strictTier0Winner.result : s2Out;
       }
     }
     if (bestStrictWinner) {
