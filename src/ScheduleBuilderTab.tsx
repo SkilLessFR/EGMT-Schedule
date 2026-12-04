@@ -374,6 +374,18 @@ export default function ScheduleBuilderTab({
     []
   );
 
+  const countGfTotalDays = useCallback(
+    (res: GeneratedScheduleResult | null, shiftsByDate: Record<string, ParsedGfShift>): number => {
+      if (!res) return 0;
+      let total = 0;
+      for (const { isoDate } of res.dateColumns) {
+        if (shiftsByDate[isoDate]) total++;
+      }
+      return total;
+    },
+    []
+  );
+
   const preferredSpec = useMemo(() => {
     if (!isAlexandruStoian || !gfSchedule) return undefined;
     return {
@@ -647,6 +659,41 @@ export default function ScheduleBuilderTab({
     []
   );
 
+  // Preserve any H8/leave entries currently edited in the blank grid even before Apply to Calendar
+  const buildEffectiveRosterWithLeaves = useCallback((): RosterData | null => {
+    if (!scheduleData || scheduleData.year !== targetYear || scheduleData.month !== targetMonth || isHistorical) {
+      return roster;
+    }
+    const LEAVE_CODES = new Set(['H8', 'ABS', 'CM', 'HUP', 'AD']);
+    const baseRows: Record<string, Record<string, string>> = {};
+    if (roster?.rows) {
+      for (const emp of Object.keys(roster.rows)) {
+        baseRows[emp] = { ...roster.rows[emp] };
+      }
+    }
+    for (const emp of Object.keys(scheduleData.rows)) {
+      if (!baseRows[emp]) baseRows[emp] = {};
+      for (const { isoDate } of scheduleData.dateColumns) {
+        const val = shiftKey(scheduleData.rows[emp]?.[isoDate] ?? '');
+        if (LEAVE_CODES.has(val)) {
+          baseRows[emp][isoDate] = val;
+        } else if (LEAVE_CODES.has(shiftKey(baseRows[emp][isoDate] ?? ''))) {
+          delete baseRows[emp][isoDate];
+        }
+      }
+    }
+    return roster
+      ? { ...roster, rows: baseRows }
+      : {
+          fileName: 'PrePlanned_Leaves',
+          month: targetMonth,
+          year: targetYear,
+          employees: Object.keys(scheduleData.rows),
+          dateColumns: scheduleData.dateColumns,
+          rows: baseRows
+        };
+  }, [roster, scheduleData, targetYear, targetMonth, isHistorical]);
+
   // Generate initial schedule, blank month (when gen disabled), or load historical schedule if already set in stone
   const runGeneration = useCallback(
     (
@@ -672,6 +719,10 @@ export default function ScheduleBuilderTab({
             excludedEmployees: Array.from(exclusions),
             preferredEmployeeSchedule: preferredSpec
           });
+          if (preferredSpec) {
+            normalAlignResultRef.current = result;
+            strictRoundRef.current = 0;
+          }
           setScheduleData(result);
         }
         setSelectedCells(new Set());
@@ -685,42 +736,15 @@ export default function ScheduleBuilderTab({
   const handleToggleScheduleGen = (enabled: boolean) => {
     if (isGenerating || enabled === scheduleGenEnabled) return;
     setScheduleGenEnabled(enabled);
-
-    // Preserve any H8/leave entries currently edited in the blank grid even before Apply to Calendar
-    let effectiveRoster: RosterData | null = roster;
-    if (scheduleData && scheduleData.year === targetYear && scheduleData.month === targetMonth && !isHistorical) {
-      const LEAVE_CODES = new Set(['H8', 'ABS', 'CM', 'HUP', 'AD']);
-      const baseRows: Record<string, Record<string, string>> = {};
-      if (roster?.rows) {
-        for (const emp of Object.keys(roster.rows)) {
-          baseRows[emp] = { ...roster.rows[emp] };
-        }
-      }
-      for (const emp of Object.keys(scheduleData.rows)) {
-        if (!baseRows[emp]) baseRows[emp] = {};
-        for (const { isoDate } of scheduleData.dateColumns) {
-          const val = shiftKey(scheduleData.rows[emp]?.[isoDate] ?? '');
-          if (LEAVE_CODES.has(val)) {
-            baseRows[emp][isoDate] = val;
-          } else if (LEAVE_CODES.has(shiftKey(baseRows[emp][isoDate] ?? ''))) {
-            delete baseRows[emp][isoDate];
-          }
-        }
-      }
-      effectiveRoster = roster
-        ? { ...roster, rows: baseRows }
-        : {
-            fileName: 'PrePlanned_Leaves',
-            month: targetMonth,
-            year: targetYear,
-            employees: Object.keys(scheduleData.rows),
-            dateColumns: scheduleData.dateColumns,
-            rows: baseRows
-          };
-    }
-
+    const effectiveRoster = buildEffectiveRosterWithLeaves();
     runGeneration(currentSeed, targetYear, targetMonth, excludedEmployees, enabled, effectiveRoster);
   };
+
+  useEffect(() => {
+    normalAlignResultRef.current = null;
+    strictRoundRef.current = 0;
+    setGfAlignNote(null);
+  }, [targetYear, targetMonth, roster]);
 
   useEffect(() => {
     if (skipInitialGenerationRef.current) {
@@ -1638,11 +1662,12 @@ export default function ScheduleBuilderTab({
                   disabled={isHistorical || isGenerating}
                   onClick={() => {
                     const nextSeed = Math.floor(Math.random() * 999999);
+                    const effectiveRoster = buildEffectiveRosterWithLeaves();
                     setIsGenerating(true);
                     setGfAlignNote(null);
                     setTimeout(() => {
                       const norm = countLegalWorkingDaysInMonth(targetMonth, targetYear);
-                      const res = generateBalancedSchedule(roster, targetYear, targetMonth, {
+                      const res = generateBalancedSchedule(effectiveRoster, targetYear, targetMonth, {
                         seed: nextSeed,
                         targetWorkingDays: norm,
                         excludedEmployees: Array.from(excludedEmployees),
@@ -1651,13 +1676,16 @@ export default function ScheduleBuilderTab({
                       });
                       normalAlignResultRef.current = res;
                       strictRoundRef.current = 0;
-                      setCurrentSeed(nextSeed);
+                      setCurrentSeed(res.seed);
                       if (!scheduleGenEnabled) setScheduleGenEnabled(true);
                       setScheduleData(res);
                       setSelectedCells(new Set());
                       setBulkFeedback(null);
                       const mCount = countStoianMatches(res, gfSchedule.shiftsByDate);
-                      setGfAlignNote(`Align Normally: ${mCount} / ${gfMatchedDays.total} days matched.`);
+                      const totalDays = countGfTotalDays(res, gfSchedule.shiftsByDate);
+                      setGfAlignNote(
+                        `Align Normally: ${mCount} / ${totalDays} days matched (Tier ${res.tier ?? 0}).`
+                      );
                       setIsGenerating(false);
                     }, 20);
                   }}
@@ -1669,46 +1697,79 @@ export default function ScheduleBuilderTab({
                   type="button"
                   disabled={isHistorical || isGenerating}
                   onClick={() => {
+                    const effectiveRoster = buildEffectiveRosterWithLeaves();
                     setIsGenerating(true);
                     setGfAlignNote(null);
                     setTimeout(() => {
                       const norm = countLegalWorkingDaysInMonth(targetMonth, targetYear);
                       const excl = Array.from(excludedEmployees);
                       if (!normalAlignResultRef.current) {
-                        normalAlignResultRef.current = generateBalancedSchedule(roster, targetYear, targetMonth, {
-                          seed: currentSeed,
-                          targetWorkingDays: norm,
-                          excludedEmployees: excl,
-                          preferredEmployeeSchedule: preferredSpec,
-                          alignmentMode: 'normal'
-                        });
+                        if (
+                          scheduleData &&
+                          !isHistorical &&
+                          scheduleGenEnabled &&
+                          scheduleData.year === targetYear &&
+                          scheduleData.month === targetMonth &&
+                          scheduleData.validation.isFullyCompliant
+                        ) {
+                          normalAlignResultRef.current = scheduleData;
+                        } else {
+                          normalAlignResultRef.current = generateBalancedSchedule(
+                            effectiveRoster,
+                            targetYear,
+                            targetMonth,
+                            {
+                              seed: currentSeed,
+                              targetWorkingDays: norm,
+                              excludedEmployees: excl,
+                              preferredEmployeeSchedule: preferredSpec,
+                              alignmentMode: 'normal'
+                            }
+                          );
+                        }
                       }
                       const normalRes = normalAlignResultRef.current;
                       const normalMatches = countStoianMatches(normalRes, gfSchedule.shiftsByDate);
-                      const curMatches = scheduleData
-                        ? countStoianMatches(scheduleData, gfSchedule.shiftsByDate)
-                        : normalMatches;
+                      const curMatches =
+                        scheduleData &&
+                        scheduleData.year === targetYear &&
+                        scheduleData.month === targetMonth &&
+                        scheduleGenEnabled
+                          ? countStoianMatches(scheduleData, gfSchedule.shiftsByDate)
+                          : normalMatches;
 
                       const round = strictRoundRef.current;
-                      strictRoundRef.current = round + 1;
                       const baseSeed = currentSeed + round * 1009;
                       let bestStrict: { result: GeneratedScheduleResult; matches: number } | null = null;
+                      let bestHitCount = 0;
 
-                      for (let k = 0; k < 5; k++) {
-                        const trialSeed = baseSeed + k * 7919;
-                        const cand = generateBalancedSchedule(roster, targetYear, targetMonth, {
+                      for (let k = 0; k < 4; k++) {
+                        const trialSeed = baseSeed + k * 7919 + 17;
+                        const cand = generateBalancedSchedule(effectiveRoster, targetYear, targetMonth, {
                           seed: trialSeed,
                           targetWorkingDays: norm,
                           excludedEmployees: excl,
                           preferredEmployeeSchedule: preferredSpec,
                           alignmentMode: 'strict',
-                          timeBudgetMs: 900
+                          minAlignedDays: curMatches + 1,
+                          timeBudgetMs: 1100
                         });
                         if (!cand.validation.isFullyCompliant) continue;
                         const m = countStoianMatches(cand, gfSchedule.shiftsByDate);
-                        if (!bestStrict || m > bestStrict.matches) {
+                        if (
+                          !bestStrict ||
+                          m > bestStrict.matches ||
+                          (m === bestStrict.matches &&
+                            ((cand.tier ?? 3) < (bestStrict.result.tier ?? 3) ||
+                              ((cand.tier ?? 3) === (bestStrict.result.tier ?? 3) &&
+                                (cand.relaxations?.length ?? 0) < (bestStrict.result.relaxations?.length ?? 0))))
+                        ) {
                           bestStrict = { result: cand, matches: m };
+                          bestHitCount = 1;
+                        } else if (m === bestStrict.matches) {
+                          bestHitCount++;
                         }
+                        if (bestStrict && bestStrict.matches > curMatches && bestHitCount >= 2) break;
                       }
 
                       if (!scheduleGenEnabled) setScheduleGenEnabled(true);
@@ -1716,17 +1777,27 @@ export default function ScheduleBuilderTab({
                       setBulkFeedback(null);
 
                       if (bestStrict && bestStrict.matches > curMatches) {
+                        strictRoundRef.current = round + 1;
                         setCurrentSeed(bestStrict.result.seed);
                         setScheduleData(bestStrict.result);
+                        const totalDays = countGfTotalDays(bestStrict.result, gfSchedule.shiftsByDate);
                         setGfAlignNote(
-                          `Align Strictly: increased to ${bestStrict.matches} / ${gfMatchedDays.total} days (Tier ${bestStrict.result.tier ?? 0}).`
+                          `Align Strictly: increased to ${bestStrict.matches} / ${totalDays} days (Tier ${bestStrict.result.tier ?? 0}).`
                         );
                       } else {
+                        strictRoundRef.current = 0;
                         setCurrentSeed(normalRes.seed);
                         setScheduleData(normalRes);
-                        setGfAlignNote(
-                          `No higher match found beyond ${curMatches} / ${gfMatchedDays.total} days — jumped back to Align Normally (${normalMatches} / ${gfMatchedDays.total} days).`
-                        );
+                        const totalDays = countGfTotalDays(normalRes, gfSchedule.shiftsByDate);
+                        if (curMatches > normalMatches) {
+                          setGfAlignNote(
+                            `No higher match found beyond ${curMatches} / ${totalDays} days — jumped back to Align Normally (${normalMatches} / ${totalDays} days).`
+                          );
+                        } else {
+                          setGfAlignNote(
+                            `Already at highest alignment found (${normalMatches} / ${totalDays} days) — keeping Align Normally.`
+                          );
+                        }
                       }
                       setIsGenerating(false);
                     }, 20);

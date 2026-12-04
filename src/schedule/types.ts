@@ -30,6 +30,7 @@ export interface ScheduleBuilderOptions {
     shifts: Record<string, string>;
   };
   alignmentMode?: 'normal' | 'strict';
+  minAlignedDays?: number;
 }
 
 export interface DayCoverage {

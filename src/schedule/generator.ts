@@ -147,7 +147,8 @@ export function generateBalancedSchedule(
       targetMonth,
       targetWorkingDays,
       seed,
-      options.preferredEmployeeSchedule
+      options.preferredEmployeeSchedule,
+      options.alignmentMode
     );
 
     const finalRows: Record<string, Record<string, string>> = {};
@@ -558,23 +559,24 @@ export function generateBalancedSchedule(
     );
   };
 
-  const stage2DeadlineMs = startTimeMs + Math.min(250, Math.floor(timeBudgetMs * 0.15));
-  let stage2FoundTier2Safe = false;
-
   const prefSpec = options.preferredEmployeeSchedule;
   const prefEmpName = prefSpec?.employee ?? '';
   const prefEmpIdx = prefEmpName ? rotatingEmployees.indexOf(prefEmpName) : -1;
   const isStrictAlign = prefEmpIdx !== -1 && options.alignmentMode === 'strict';
+  const stage2DeadlineMs =
+    startTimeMs +
+    Math.min(isStrictAlign ? 80 : 250, Math.floor(timeBudgetMs * (isStrictAlign ? 0.08 : 0.15)));
+  let stage2FoundTier2Safe = false;
   const prefDayArr: string[] =
     prefEmpIdx !== -1
       ? dateColumns.map(({ isoDate }) => (prefSpec?.shifts?.[isoDate] ?? '').trim().toUpperCase())
       : [];
   const prefDayBonus = new Float64Array(daysCount * 4);
   if (prefEmpIdx !== -1) {
-    const matchMain = isStrictAlign ? -450 : -220;
-    const matchAlt = isStrictAlign ? -380 : -180;
-    const misMain = isStrictAlign ? 85 : 40;
-    const misAlt = isStrictAlign ? 75 : 35;
+    const matchMain = isStrictAlign ? -550 : -220;
+    const matchAlt = isStrictAlign ? -500 : -180;
+    const misMain = isStrictAlign ? 100 : 40;
+    const misAlt = isStrictAlign ? 90 : 35;
     for (let d = 0; d < daysCount; d++) {
       const p = prefDayArr[d];
       const base = d * 4;
@@ -800,7 +802,7 @@ export function generateBalancedSchedule(
     }
   }
 
-  if (bestReport?.isFullyCompliant && bestHandoffSafe) {
+  if (bestReport?.isFullyCompliant && bestHandoffSafe && prefEmpIdx === -1) {
     return {
       month: targetMonth,
       year: targetYear,
@@ -1444,10 +1446,154 @@ export function generateBalancedSchedule(
       return matched;
     };
 
+    const solveIdealPrefPath = (dag: EmpDag, prefNoise: Float64Array | null = null): number[] => {
+      if (dag.maxNodes > dpNextBuf.length) {
+        dpNextBuf = new Float64Array(dag.maxNodes + 64);
+        dpCurBuf = new Float64Array(dag.maxNodes + 64);
+      }
+      for (let d = 0; d < daysCount; d++) {
+        const want = prefDayArr[d];
+        const base = d * 4;
+        for (let a = 0; a < 4; a++) {
+          dayCostScratch[base + a] =
+            (want && ACT_SHIFT[a] === want ? -1000 : 0) + (prefNoise ? prefNoise[base + a] : 0);
+        }
+      }
+      const { layers, cAct: dpChoicesAct, cNext: dpChoicesNext } = dag;
+      for (let d = daysCount - 1; d >= 0; d--) {
+        const layer = layers[d];
+        const nNodes = layer.length;
+        const cAct = dpChoicesAct[d];
+        const cNext = dpChoicesNext[d];
+        const base = d * 4;
+        const isLast = d === daysCount - 1;
+        const c0 = dayCostScratch[base + 0];
+        const c1 = dayCostScratch[base + 1];
+        const c2 = dayCostScratch[base + 2];
+        const c3 = dayCostScratch[base + 3];
+        for (let u = 0; u < nNodes; u++) {
+          const edges = layer[u];
+          const elen = edges.length;
+          let bestVal = Infinity;
+          let bestA = 3;
+          let bestV = 0;
+          for (let ei = 0; ei < elen; ei++) {
+            const edge = edges[ei];
+            const act = edge.act;
+            const actCost = act === 0 ? c0 : act === 1 ? c1 : act === 2 ? c2 : c3;
+            const vCost = isLast ? 0 : dpNextBuf[edge.nextNode];
+            const val = actCost + edge.pen + vCost;
+            if (val < bestVal) {
+              bestVal = val;
+              bestA = act;
+              bestV = edge.nextNode;
+            }
+          }
+          dpCurBuf[u] = bestVal;
+          cAct[u] = bestA;
+          cNext[u] = bestV;
+        }
+        const tmp = dpNextBuf;
+        dpNextBuf = dpCurBuf;
+        dpCurBuf = tmp;
+      }
+      const path = new Array<number>(daysCount);
+      let curNode = 0;
+      for (let d = 0; d < daysCount; d++) {
+        path[d] = dpChoicesAct[d][curNode];
+        curNode = dpChoicesNext[d][curNode];
+      }
+      return path;
+    };
+    const evalPathPrefBonus = (path: number[]): number => {
+      if (prefEmpIdx === -1) return 0;
+      let sum = 0;
+      for (let d = 0; d < daysCount; d++) {
+        sum += prefDayBonus[d * 4 + path[d]];
+      }
+      return sum;
+    };
+    const countPathMatches = (path: number[]): number => {
+      if (prefEmpIdx === -1) return 0;
+      let m = 0;
+      for (let d = 0; d < daysCount; d++) {
+        const want = prefDayArr[d];
+        if (want && ACT_SHIFT[path[d]] === want) m++;
+      }
+      return m;
+    };
+    const polishAlignmentPairs = (
+      dags: EmpDag[],
+      paths: number[][],
+      curM: Int32Array,
+      curA: Int32Array,
+      curN: Int32Array,
+      tier: ComplianceTier
+    ): void => {
+      if (prefEmpIdx === -1) return;
+      if (evalCovWeighted(curM, curA, curN, null, tier).hard > 0) return;
+      for (let pass = 0; pass < 2; pass++) {
+        let improved = false;
+        for (let otherIdx = 0; otherIdx < R; otherIdx++) {
+          if (otherIdx === prefEmpIdx) continue;
+          const oldPref = paths[prefEmpIdx];
+          const oldOther = paths[otherIdx];
+          const oldMatches = countPathMatches(oldPref);
+          addPath(oldPref, -1, curM, curA, curN);
+          addPath(oldOther, -1, curM, curA, curN);
+          const newPref = solveBestPath(dags[prefEmpIdx], curM, curA, curN, null, null, tier, prefEmpIdx);
+          addPath(newPref, 1, curM, curA, curN);
+          const newOther = solveBestPath(dags[otherIdx], curM, curA, curN, null, null, tier, otherIdx);
+          addPath(newOther, 1, curM, curA, curN);
+          const afterHard = evalCovWeighted(curM, curA, curN, null, tier).hard;
+          if (afterHard === 0 && countPathMatches(newPref) > oldMatches) {
+            paths[prefEmpIdx] = newPref;
+            paths[otherIdx] = newOther;
+            improved = true;
+          } else {
+            addPath(newPref, -1, curM, curA, curN);
+            addPath(newOther, -1, curM, curA, curN);
+            paths[prefEmpIdx] = oldPref;
+            paths[otherIdx] = oldOther;
+            addPath(oldPref, 1, curM, curA, curN);
+            addPath(oldOther, 1, curM, curA, curN);
+          }
+        }
+        if (!improved) break;
+      }
+    };
+
+    let maxPossibleDagMatches = daysCount;
+    if (prefEmpIdx !== -1) {
+      const topTier = activeTiers[activeTiers.length - 1];
+      const maxTierCfg = getTierConfig(topTier);
+      const { sanitizedHist, adjLeaveBefore } = stage3EmpData[prefEmpIdx];
+      const maxDag = buildEmpDag(
+        sanitizedHist,
+        maxTierCfg.minRest,
+        maxTierCfg.allowShortBlock2,
+        maxTierCfg.allowShortBlock2 && adjLeaveBefore
+      );
+      if (maxDag.feasible) {
+        const idealPath = solveIdealPrefPath(maxDag);
+        maxPossibleDagMatches = countPathMatches(idealPath);
+      } else {
+        maxPossibleDagMatches = 0;
+      }
+    }
+
     let strictTier0Winner: { result: GeneratedScheduleResult; matches: number } | null = null;
     let bestStrictWinner: { result: GeneratedScheduleResult; matches: number; tier: ComplianceTier } | null = null;
+    let skipStage3ForCeiling = false;
+    if (isStrictAlign && options.minAlignedDays !== undefined && maxPossibleDagMatches < options.minAlignedDays) {
+      skipStage3ForCeiling = true;
+      for (const t of activeTiers) {
+        const s2Hit = tryStage2AtTier(t);
+        if (s2Hit) return s2Hit;
+      }
+    }
 
-    for (let ti = 0; ti < activeTiers.length; ti++) {
+    for (let ti = 0; ti < activeTiers.length && !skipStage3ForCeiling; ti++) {
       const tier = activeTiers[ti];
       const cfg = getTierConfig(tier);
       const dags = stage3EmpData.map(({ sanitizedHist, adjLeaveBefore }) =>
@@ -1470,10 +1616,14 @@ export function generateBalancedSchedule(
       }
 
       const remBudgetMs = Math.max(0, totalDeadlineMs - nowMs);
-      const remShares = activeTiers
-        .slice(ti)
-        .reduce((sum, t) => sum + getTierConfig(t).budgetShare, 0);
-      const tierAllocMs = remShares > 0 ? (remBudgetMs * cfg.budgetShare) / remShares : remBudgetMs;
+      const tierAllocMs = isStrictAlign
+        ? remBudgetMs / Math.max(1, activeTiers.length - ti)
+        : (() => {
+            const remShares = activeTiers
+              .slice(ti)
+              .reduce((sum, t) => sum + getTierConfig(t).budgetShare, 0);
+            return remShares > 0 ? (remBudgetMs * cfg.budgetShare) / remShares : remBudgetMs;
+          })();
       const tierDeadlineMs = Math.min(totalDeadlineMs, nowMs + tierAllocMs);
 
       const dayActMasks = buildDayActMasks(dags);
@@ -1489,8 +1639,14 @@ export function generateBalancedSchedule(
       const canSeedStage2 =
         priorBestPaths.length === R &&
         priorBestPaths.every((p, idx) => isStage3PathValid(dags[idx], p));
-      const numRestarts = tier === 0 ? 6 : tier === 1 ? 6 : 10;
+      const tierStoianIdeal =
+        prefEmpIdx !== -1
+          ? solveIdealPrefPath(dags[prefEmpIdx])
+          : null;
+      const tierDagMaxMatches = tierStoianIdeal ? countPathMatches(tierStoianIdeal) : 0;
+      const numRestarts = isStrictAlign ? 8 : (tier === 0 ? 6 : tier === 1 ? 6 : 10);
       let compliantRestarts = 0;
+      let tierBestMatches = -1;
       let tierBestWinner: {
         rows: Record<string, Record<string, string>>;
         report: ScheduleValidationReport;
@@ -1515,13 +1671,16 @@ export function generateBalancedSchedule(
         if (s2Rep.isFullyCompliant) {
           const s2Safe = isMonthEndHandoffSafe(stage2BestRows);
           const s2Matches = prefEmpIdx !== -1 ? countMatchedDays(stage2BestRows) : 0;
+          tierBestMatches = s2Matches;
           tierBestWinner = {
             rows: stage2BestRows,
             report: s2Rep,
             relaxations: s2Relax,
             handoffSafe: s2Safe,
             seed: stage2BestSeed,
-            score: (s2Safe ? 0 : 10000) + s2Relax.length * 10 - s2Matches * 100
+            score: isStrictAlign
+              ? -s2Matches * 100000 + (s2Safe ? 0 : 10000) + s2Relax.length * 10
+              : (s2Safe ? 0 : 10000) + s2Relax.length * 10 - s2Matches * 100
           };
           if (s2Safe && prefEmpIdx === -1) {
             return {
@@ -1545,8 +1704,15 @@ export function generateBalancedSchedule(
 
       for (let restart = 0; restart < numRestarts; restart++) {
         if (performance.now() >= tierDeadlineMs) break;
-        if (tierBestWinner?.handoffSafe) break;
-        if (tierBestWinner && (compliantRestarts >= 3 || restart >= 4)) break;
+        if (prefEmpIdx === -1) {
+          if (tierBestWinner?.handoffSafe) break;
+          if (tierBestWinner && (compliantRestarts >= 3 || restart >= 4)) break;
+        } else if (!isStrictAlign) {
+          if (tierBestWinner?.handoffSafe && compliantRestarts >= 3) break;
+          if (tierBestWinner && compliantRestarts >= 4) break;
+        } else {
+          if (tierBestWinner?.handoffSafe && tierBestMatches >= tierDagMaxMatches) break;
+        }
 
         dayWeights.fill(1);
         let paths: number[][] = new Array(R);
@@ -1555,8 +1721,33 @@ export function generateBalancedSchedule(
         const curN = new Int32Array(daysCount);
         const order = Array.from({ length: R }, (_, i) => i);
         shuffleStage3(order);
+        const pinStoian = isStrictAlign && restart < 4 && tierStoianIdeal !== null;
 
-        if (restart === 0 && canSeedStage2) {
+        if (!pinStoian && prefEmpIdx !== -1 && (isStrictAlign || restart % 2 === 1)) {
+          const pPos = order.indexOf(prefEmpIdx);
+          if (pPos > 0) {
+            order[pPos] = order[0];
+            order[0] = prefEmpIdx;
+          }
+        }
+
+        if (pinStoian && tierStoianIdeal) {
+          let pinnedPath = tierStoianIdeal;
+          if (restart > 0) {
+            for (let k = 0; k < noise.length; k++) noise[k] = nextRand() * 450;
+            pinnedPath = solveIdealPrefPath(dags[prefEmpIdx], noise);
+          }
+          paths[prefEmpIdx] = pinnedPath;
+          addPath(pinnedPath, 1, curM, curA, curN);
+          for (let oi = 0; oi < R; oi++) {
+            const eIdx = order[oi];
+            if (eIdx === prefEmpIdx) continue;
+            for (let k = 0; k < noise.length; k++) noise[k] = nextRand() * (restart === 0 ? 10 : 8);
+            const p = solveBestPath(dags[eIdx], curM, curA, curN, null, noise, tier, eIdx);
+            paths[eIdx] = p;
+            addPath(p, 1, curM, curA, curN);
+          }
+        } else if (restart === 0 && canSeedStage2) {
           for (let eIdx = 0; eIdx < R; eIdx++) {
             paths[eIdx] = priorBestPaths[eIdx];
             addPath(paths[eIdx], 1, curM, curA, curN);
@@ -1577,33 +1768,52 @@ export function generateBalancedSchedule(
         }
 
         // Coordinate-descent best-response sweeps
-        const runSweeps = (maxSweeps: number, useWeights: boolean) => {
+        const runSweeps = (maxSweeps: number, useWeights: boolean, skipEmpIdx: number = -1) => {
           const wArr = useWeights ? dayWeights : null;
           for (let sweep = 0; sweep < maxSweeps; sweep++) {
             let changed = false;
             for (let oi = 0; oi < R; oi++) {
               const eIdx = order[(oi + sweep) % R];
+              if (eIdx === skipEmpIdx) continue;
               const oldP = paths[eIdx];
-              const before = evalCovWeighted(curM, curA, curN, wArr, tier).weightedTotal;
+              const beforeEval = evalCovWeighted(curM, curA, curN, wArr, tier);
               addPath(oldP, -1, curM, curA, curN);
               const newP = solveBestPath(dags[eIdx], curM, curA, curN, wArr, null, tier, eIdx);
               addPath(newP, 1, curM, curA, curN);
-              const after = evalCovWeighted(curM, curA, curN, wArr, tier).weightedTotal;
-              if (after < before) {
-                paths[eIdx] = newP;
-                changed = true;
-              } else if (after > before) {
-                addPath(newP, -1, curM, curA, curN);
-                addPath(oldP, 1, curM, curA, curN);
+              const afterEval = evalCovWeighted(curM, curA, curN, wArr, tier);
+              if (eIdx === prefEmpIdx) {
+                const beforeObj = beforeEval.weightedTotal + evalPathPrefBonus(oldP);
+                const afterObj = afterEval.weightedTotal + evalPathPrefBonus(newP);
+                if (afterEval.hard < beforeEval.hard || (afterEval.hard === beforeEval.hard && afterObj < beforeObj)) {
+                  paths[eIdx] = newP;
+                  changed = true;
+                } else if (afterEval.hard > beforeEval.hard || (afterEval.hard === beforeEval.hard && afterObj > beforeObj)) {
+                  addPath(newP, -1, curM, curA, curN);
+                  addPath(oldP, 1, curM, curA, curN);
+                } else {
+                  paths[eIdx] = newP;
+                }
               } else {
-                paths[eIdx] = newP;
+                const before = beforeEval.weightedTotal;
+                const after = afterEval.weightedTotal;
+                if (after < before) {
+                  paths[eIdx] = newP;
+                  changed = true;
+                } else if (after > before) {
+                  addPath(newP, -1, curM, curA, curN);
+                  addPath(oldP, 1, curM, curA, curN);
+                } else {
+                  paths[eIdx] = newP;
+                }
               }
             }
             if (!changed) break;
           }
         };
 
-        if (!(restart === 0 && canSeedStage2)) {
+        if (pinStoian) {
+          runSweeps(4, false, prefEmpIdx);
+        } else if (prefEmpIdx !== -1 || !(restart === 0 && canSeedStage2)) {
           runSweeps(3, false);
         }
 
@@ -1613,91 +1823,110 @@ export function generateBalancedSchedule(
         let bestRestartTotal = curEval.total;
         let bestRestartPaths = paths.map((p) => p);
 
-        let temp = 1600;
-        const cool = 0.994;
-        const saSteps = curEval.hard > 0 ? 1500 : 0;
-        for (let step = 0; step < saSteps && bestRestartHard > 0; step++) {
-          if ((step & 15) === 0 && performance.now() >= tierDeadlineMs) break;
+        const runSaPhase = (maxSteps: number, skipEmpIdx: number) => {
+          let temp = 1600;
+          const cool = 0.994;
+          for (let step = 0; step < maxSteps && bestRestartHard > 0; step++) {
+            if ((step & 15) === 0 && performance.now() >= tierDeadlineMs) break;
 
-          const badDays: number[] = [];
-          for (let d = 0; d < daysCount; d++) {
-            if (!isCoverageFeasibleForTier(curM[d], curA[d] + fixedAfternoonCoverage[d], curN[d], tier)) {
-              badDays.push(d);
-            }
-          }
-          if (badDays.length === 0) break;
-
-          // Guided Local Search: boost weights on stubborn bad days every 35 steps
-          if (step > 0 && step % 35 === 0) {
-            for (const bd of badDays) {
-              dayWeights[bd] = Math.min(8, dayWeights[bd] + 0.5);
-            }
-            if (step % 210 === 0) {
-              for (let d = 0; d < daysCount; d++) dayWeights[d] = 1 + (dayWeights[d] - 1) * 0.5;
-            }
-            curEval = evalCovWeighted(curM, curA, curN, dayWeights, tier);
-          }
-
-          const focusDay = badDays[Math.floor(nextRand() * badDays.length)];
-          const k = Math.min(R, step % 3 === 0 ? 3 : 2);
-          const ruinGroup = selectStage3RuinGroup(focusDay, k, curM, curA, curN, paths, dayActMasks, tier);
-
-          const savedSub: number[][] = ruinGroup.map((idx) => paths[idx]);
-
-          for (let gi = 0; gi < ruinGroup.length; gi++) {
-            addPath(paths[ruinGroup[gi]], -1, curM, curA, curN);
-          }
-
-          const noiseAmp = Math.min(350, temp * 0.32);
-          for (let gi = 0; gi < ruinGroup.length; gi++) {
-            const eIdx = ruinGroup[gi];
-            if (gi === 0 && nextRand() < 0.5) {
-              for (let nk = 0; nk < noise.length; nk++) noise[nk] = nextRand() * 6;
-              for (let d = Math.max(0, focusDay - 5); d <= Math.min(daysCount - 1, focusDay + 5); d++) {
-                for (let a = 0; a < 4; a++) noise[d * 4 + a] += (nextRand() - 0.5) * noiseAmp * 3;
+            const badDays: number[] = [];
+            for (let d = 0; d < daysCount; d++) {
+              if (!isCoverageFeasibleForTier(curM[d], curA[d] + fixedAfternoonCoverage[d], curN[d], tier)) {
+                badDays.push(d);
               }
-            } else {
-              for (let nk = 0; nk < noise.length; nk++) noise[nk] = nextRand() * (4 + noiseAmp * 0.25);
             }
-            const newP = solveBestPath(dags[eIdx], curM, curA, curN, dayWeights, noise, tier, eIdx);
-            paths[eIdx] = newP;
-            addPath(newP, 1, curM, curA, curN);
-          }
+            if (badDays.length === 0) break;
 
-          let nextEval = evalCovWeighted(curM, curA, curN, dayWeights, tier);
-          const improvedRecord = nextEval.hard < bestRestartHard;
-          if (improvedRecord) {
-            runSweeps(2, true);
-            nextEval = evalCovWeighted(curM, curA, curN, dayWeights, tier);
-          }
-
-          const delta = nextEval.weightedTotal - curEval.weightedTotal;
-          const accept =
-            improvedRecord ||
-            delta <= 0 ||
-            nextRand() < Math.exp(-delta / Math.max(1, temp));
-
-          if (accept) {
-            curEval = nextEval;
-            if (
-              curEval.hard < bestRestartHard ||
-              (curEval.hard === bestRestartHard && curEval.total < bestRestartTotal)
-            ) {
-              bestRestartHard = curEval.hard;
-              bestRestartTotal = curEval.total;
-              bestRestartPaths = paths.map((p) => p);
-              if (bestRestartHard === 0) break;
+            // Guided Local Search: boost weights on stubborn bad days every 35 steps
+            if (step > 0 && step % 35 === 0) {
+              for (const bd of badDays) {
+                dayWeights[bd] = Math.min(8, dayWeights[bd] + 0.5);
+              }
+              if (step % 210 === 0) {
+                for (let d = 0; d < daysCount; d++) dayWeights[d] = 1 + (dayWeights[d] - 1) * 0.5;
+              }
+              curEval = evalCovWeighted(curM, curA, curN, dayWeights, tier);
             }
-          } else {
+
+            const focusDay = badDays[Math.floor(nextRand() * badDays.length)];
+            const k = Math.min(R, step % 3 === 0 ? 3 : 2);
+            let ruinGroup = selectStage3RuinGroup(focusDay, k, curM, curA, curN, paths, dayActMasks, tier);
+            if (skipEmpIdx !== -1) {
+              ruinGroup = ruinGroup.filter((idx) => idx !== skipEmpIdx);
+              if (ruinGroup.length === 0 && R > 1) {
+                const alt = order.find((idx) => idx !== skipEmpIdx);
+                if (alt !== undefined) ruinGroup = [alt];
+              }
+            }
+
+            const savedSub: number[][] = ruinGroup.map((idx) => paths[idx]);
+
+            for (let gi = 0; gi < ruinGroup.length; gi++) {
+              addPath(paths[ruinGroup[gi]], -1, curM, curA, curN);
+            }
+
+            const noiseAmp = Math.min(350, temp * 0.32);
             for (let gi = 0; gi < ruinGroup.length; gi++) {
               const eIdx = ruinGroup[gi];
-              addPath(paths[eIdx], -1, curM, curA, curN);
-              paths[eIdx] = savedSub[gi];
-              addPath(savedSub[gi], 1, curM, curA, curN);
+              if (gi === 0 && nextRand() < 0.5) {
+                for (let nk = 0; nk < noise.length; nk++) noise[nk] = nextRand() * 6;
+                for (let d = Math.max(0, focusDay - 5); d <= Math.min(daysCount - 1, focusDay + 5); d++) {
+                  for (let a = 0; a < 4; a++) noise[d * 4 + a] += (nextRand() - 0.5) * noiseAmp * 3;
+                }
+              } else {
+                for (let nk = 0; nk < noise.length; nk++) noise[nk] = nextRand() * (4 + noiseAmp * 0.25);
+              }
+              const newP = solveBestPath(dags[eIdx], curM, curA, curN, dayWeights, noise, tier, eIdx);
+              paths[eIdx] = newP;
+              addPath(newP, 1, curM, curA, curN);
             }
-          }
 
-          temp *= cool;
+            let nextEval = evalCovWeighted(curM, curA, curN, dayWeights, tier);
+            const improvedRecord = nextEval.hard < bestRestartHard;
+            if (improvedRecord) {
+              runSweeps(2, true, skipEmpIdx);
+              nextEval = evalCovWeighted(curM, curA, curN, dayWeights, tier);
+            }
+
+            const delta = nextEval.weightedTotal - curEval.weightedTotal;
+            const accept =
+              improvedRecord ||
+              delta <= 0 ||
+              nextRand() < Math.exp(-delta / Math.max(1, temp));
+
+            if (accept) {
+              curEval = nextEval;
+              if (
+                curEval.hard < bestRestartHard ||
+                (curEval.hard === bestRestartHard && curEval.total < bestRestartTotal)
+              ) {
+                bestRestartHard = curEval.hard;
+                bestRestartTotal = curEval.total;
+                bestRestartPaths = paths.map((p) => p);
+                if (bestRestartHard === 0) break;
+              }
+            } else {
+              for (let gi = 0; gi < ruinGroup.length; gi++) {
+                const eIdx = ruinGroup[gi];
+                addPath(paths[eIdx], -1, curM, curA, curN);
+                paths[eIdx] = savedSub[gi];
+                addPath(savedSub[gi], 1, curM, curA, curN);
+              }
+            }
+
+            temp *= cool;
+          }
+        };
+
+        if (curEval.hard > 0) {
+          if (pinStoian) {
+            runSaPhase(1000, prefEmpIdx);
+            if (bestRestartHard > 0 && performance.now() < tierDeadlineMs) {
+              runSaPhase(400, -1);
+            }
+          } else {
+            runSaPhase(1500, -1);
+          }
         }
 
         paths = bestRestartPaths;
@@ -1705,7 +1934,14 @@ export function generateBalancedSchedule(
         curA.fill(0);
         curN.fill(0);
         for (let idx = 0; idx < R; idx++) addPath(paths[idx], 1, curM, curA, curN);
-        runSweeps(2, false);
+        if (pinStoian && bestRestartHard === 0) {
+          runSweeps(2, false, prefEmpIdx);
+        } else {
+          runSweeps(2, false);
+        }
+        if (prefEmpIdx !== -1 && evalCovWeighted(curM, curA, curN, null, tier).hard === 0) {
+          polishAlignmentPairs(dags, paths, curM, curA, curN, tier);
+        }
 
         const candidateRows = buildRowsFromPaths(paths);
         const candRelax: RelaxationRecord[] = [];
@@ -1730,8 +1966,11 @@ export function generateBalancedSchedule(
         if (testReport.isFullyCompliant) {
           compliantRestarts++;
           const candMatches = prefEmpIdx !== -1 ? countMatchedDays(candidateRows) : 0;
-          const wScore = (curHandoffSafe ? 0 : 10000) + candRelax.length * 10 - candMatches * 100;
+          const wScore = isStrictAlign
+            ? -candMatches * 100000 + (curHandoffSafe ? 0 : 10000) + candRelax.length * 10
+            : (curHandoffSafe ? 0 : 10000) + candRelax.length * 10 - candMatches * 100;
           if (!tierBestWinner || wScore < tierBestWinner.score) {
+            tierBestMatches = Math.max(tierBestMatches, candMatches);
             tierBestWinner = {
               rows: candidateRows,
               report: testReport,
@@ -1740,7 +1979,14 @@ export function generateBalancedSchedule(
               seed: seed + restart,
               score: wScore
             };
-            if (curHandoffSafe && (prefEmpIdx === -1 || compliantRestarts >= 3)) break;
+            if (
+              curHandoffSafe &&
+              (prefEmpIdx === -1 ||
+                (!isStrictAlign && compliantRestarts >= 3) ||
+                (isStrictAlign && tierBestMatches >= tierDagMaxMatches))
+            ) {
+              break;
+            }
           }
         }
       }
@@ -1782,6 +2028,7 @@ export function generateBalancedSchedule(
               tier
             };
           }
+          if (bestStrictWinner.matches >= maxPossibleDagMatches) break;
           continue;
         }
         if (tier === 0) {
@@ -1820,6 +2067,7 @@ export function generateBalancedSchedule(
               tier
             };
           }
+          if (bestStrictWinner.matches >= maxPossibleDagMatches) break;
           continue;
         }
         if (tier === 0) {
