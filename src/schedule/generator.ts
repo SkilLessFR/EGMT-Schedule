@@ -11,7 +11,6 @@ import {
   FIXED_WEEKDAY_MA_EMPLOYEES,
   FIXED_STAFF_EXEMPT_OFF_DATES,
   ROMANIAN_HOLIDAYS,
-  DAG_NEXT_SHIFT_ACT,
   DAG_LEAVE_CODES,
   shiftKey
 } from './constants';
@@ -23,13 +22,11 @@ import {
 } from './dateUtils';
 import {
   getActiveTailBlock,
-  getActiveTailRest,
   getEmployeeHistoryTail,
   extractRawHistoryTail
 } from './historyUtils';
 import { minCostMatching } from './hungarian';
 import {
-  encodeStage3DagState,
   canDoShift,
   buildDagDayActMasks,
   isDagPathValid,
@@ -42,9 +39,19 @@ import { calculateAbsReadjustments } from './readjustment';
 import {
   getTierConfig,
   isCoverageFeasibleForTier,
-  tierCovPenalty,
   canSatisfyDailyCapacityForTier
 } from '../relaxation';
+import {
+  ACT_SHIFT,
+  shToIdx,
+  buildStage3EmpDag,
+  createCsrDpBuffers,
+  solveCsrDagPath,
+  calcCsrPathEdgePen,
+  fastTierCovPenalty,
+  checkMonthEndHandoffSafe,
+  type EmpDag
+} from './stage3Dag';
 
 /**
  * Core Schedule Generation Function
@@ -424,71 +431,15 @@ export function generateBalancedSchedule(
   let bestHandoffSafe = false;
   let finalSeed = seed;
 
-  const nextMonthMinRotA = [1, 2, 3].map((dayOfMonth) => {
-    const d = new Date(targetYear, targetMonth + 1, dayOfMonth);
-    const y = d.getFullYear();
-    const m = d.getMonth() + 1;
-    const iso = `${y}-${String(m).padStart(2, '0')}-${String(dayOfMonth).padStart(2, '0')}`;
-    const dow = d.getDay();
-    const isOff = dow === 0 || dow === 6 || ROMANIAN_HOLIDAYS.has(iso) || FIXED_STAFF_EXEMPT_OFF_DATES.has(iso);
-    const fixedA = (!isOff && fixedWeekdayMAEmployees.length > 0 && getIsoWeekNumber(d) % 2 === 0)
-      ? fixedWeekdayMAEmployees.length
-      : 0;
-    return Math.max(0, 2 - fixedA);
-  });
-
-  const isMonthEndHandoffSafe = (rows: Record<string, Record<string, string>>): boolean => {
-    if (rotatingEmployees.length < 6) return true;
-    const isRest = (s: string) => s === 'OFF' || s === 'H8' || s === 'HUP' || s === 'ABS' || s === 'AD';
-    const tails = rotatingEmployees.map((emp) => {
-      const len = Math.min(6, dateColumns.length);
-      const tail: string[] = [];
-      for (let idx = dateColumns.length - len; idx < dateColumns.length; idx++) {
-        const s = shiftKey(rows[emp]?.[dateColumns[idx].isoDate] ?? 'OFF');
-        tail.push(isRest(s) ? 'OFF' : s);
-      }
-      let tailWorkStreak = 0;
-      let tailOffStreak = 0;
-      let tailWorkShift: string | null = null;
-      let lastWorkShift: string | null = null;
-      for (let i = tail.length - 1; i >= 0; i--) {
-        if (tail[i] !== 'OFF') {
-          if (!lastWorkShift) lastWorkShift = tail[i];
-          if (tailOffStreak === 0) {
-            tailWorkStreak++;
-            tailWorkShift = tail[i];
-          } else {
-            break;
-          }
-        } else {
-          if (tailWorkStreak > 0) break;
-          tailOffStreak++;
-        }
-      }
-      return { tailWorkShift, tailWorkStreak, tailOffStreak, lastWorkShift };
-    });
-
-    for (const k of [1, 2, 3]) {
-      let eligN = 0;
-      let eligA = 0;
-      let eligM = 0;
-      for (const t of tails) {
-        const canCover = (target: 'M' | 'A' | 'N', prevShift: 'M' | 'A' | 'N') => {
-          if (t.tailWorkShift === target && t.tailWorkStreak <= 5 - k) return true;
-          if (t.tailWorkShift === null && t.lastWorkShift === prevShift && t.tailOffStreak >= (k === 1 ? 2 : 1)) return true;
-          if (k === 3 && t.tailWorkShift === prevShift && t.tailWorkStreak >= 3) return true;
-          return false;
-        };
-        if (canCover('N', 'M')) eligN++;
-        if (canCover('A', 'N')) eligA++;
-        if (canCover('M', 'A')) eligM++;
-      }
-      if (eligN < 2 || eligA < nextMonthMinRotA[k - 1] || eligM < 1) {
-        return false;
-      }
-    }
-    return true;
-  };
+  const isMonthEndHandoffSafe = (rows: Record<string, Record<string, string>>): boolean =>
+    checkMonthEndHandoffSafe(
+      rows,
+      rotatingEmployees,
+      dateColumns,
+      fixedWeekdayMAEmployees,
+      targetYear,
+      targetMonth
+    );
 
   interface CandidateConfig {
     template: string[];
@@ -605,10 +556,11 @@ export function generateBalancedSchedule(
     }
   }
 
-  for (const sOffset of SEED_OFFSETS) {
-    if (bestReport && (stage2FoundTier2Safe || performance.now() >= stage2DeadlineMs || performance.now() >= totalDeadlineMs)) {
-      break;
-    }
+  if (!isDeepAlign) {
+    for (const sOffset of SEED_OFFSETS) {
+      if (bestReport && (stage2FoundTier2Safe || performance.now() >= stage2DeadlineMs || performance.now() >= totalDeadlineMs)) {
+        break;
+      }
     const effSeed = seed + sOffset;
 
     const allCandidates: CandidateConfig[] = [];
@@ -801,6 +753,7 @@ export function generateBalancedSchedule(
     if ((bestReport?.isFullyCompliant && bestHandoffSafe) || stage2FoundTier2Safe) {
       break;
     }
+    }
   }
 
   if (bestReport?.isFullyCompliant && bestHandoffSafe && prefEmpIdx === -1) {
@@ -873,223 +826,23 @@ export function generateBalancedSchedule(
 
   // Stage 3: Exact Legal-Trajectory DP + Large Neighborhood Search across active tiers
   if (rotatingEmployees.length > 0 && targetWorkingDays > 0 && targetWorkingDays <= daysCount) {
-    const ACT_SHIFT = ['A', 'M', 'N', 'OFF'] as const;
-    const NEXT_SH = DAG_NEXT_SHIFT_ACT;
-    const shToIdx = (s: string) => (s === 'A' ? 0 : s === 'M' ? 1 : s === 'N' ? 2 : 3);
-    const numStatesPerDay = (targetWorkingDays + 1) * 4 * 13 * 2;
-    const encState = encodeStage3DagState;
-
-    interface DagEdge {
-      act: number;
-      nextNode: number;
-      pen: number;
-    }
-    interface EmpDag {
-      layers: DagEdge[][][]; // layers[d][nodeIdx] -> outgoing edges to layers[d+1]
-      feasible: boolean;
-      maxNodes: number;
-      cAct: Int8Array[];
-      cNext: Int32Array[];
-    }
-
     const buildEmpDag = (
       history: string[],
       minNonNightRest: number,
       allowShortBlock2: boolean,
       adjLeaveBefore: boolean
-    ): EmpDag => {
-      const hasHistory = history.length > 0;
-      const activeTailWork = getActiveTailBlock(history);
-      const activeTailRest = activeTailWork.length === 0 ? getActiveTailRest(history) : [];
-      let lastHistWork: string | null = null;
-      for (let i = history.length - 1; i >= 0; i--) {
-        if (history[i] === 'A' || history[i] === 'M' || history[i] === 'N') {
-          lastHistWork = history[i];
-          break;
-        }
-      }
+    ): EmpDag =>
+      buildStage3EmpDag(
+        history,
+        daysCount,
+        targetWorkingDays,
+        minNonNightRest,
+        allowShortBlock2,
+        adjLeaveBefore
+      );
 
-      // Compute outgoing transitions from virtual start node (at d = 0 -> state at d = 1)
-      const startEdges: Array<{ act: number; nextState: number; pen: number }> = [];
-      if (activeTailWork.length > 0) {
-        const curShift = activeTailWork[activeTailWork.length - 1];
-        const curIdx = shToIdx(curShift);
-        const totalWorkTail = activeTailWork.length;
-        let sameLen = 0;
-        for (let i = activeTailWork.length - 1; i >= 0 && activeTailWork[i] === curShift; i--) sameLen++;
-        if (totalWorkTail < 5 && targetWorkingDays >= 1) {
-          const nextMl = adjLeaveBefore ? 5 + totalWorkTail : totalWorkTail;
-          startEdges.push({ act: curIdx, nextState: encState(1, curIdx, nextMl, 0), pen: 0 });
-        }
-        if (sameLen >= 3 || adjLeaveBefore) {
-          startEdges.push({ act: 3, nextState: encState(0, curIdx, 10, 0), pen: 0 });
-        }
-      } else if (hasHistory) {
-        const restLen = activeTailRest.length;
-        const lastIdx = lastHistWork ? shToIdx(lastHistWork) : 3;
-        if (restLen < 3) {
-          startEdges.push({ act: 3, nextState: encState(0, lastIdx, 10 + restLen, 0), pen: 0 });
-        }
-        const reqRest = lastIdx === 2 ? 2 : (adjLeaveBefore ? 1 : minNonNightRest);
-        if (targetWorkingDays >= 1 && (lastIdx === 3 || restLen >= reqRest)) {
-          const pen = lastIdx !== 3 && lastIdx !== 2 && restLen === 1 && !adjLeaveBefore ? 15 : 0;
-          const firstMl = adjLeaveBefore ? 5 : 0;
-          if (lastIdx === 3) {
-            for (const ns of [0, 1, 2]) {
-              startEdges.push({ act: ns, nextState: encState(1, ns, firstMl, 0), pen: 0 });
-            }
-          } else {
-            const ns = NEXT_SH[lastIdx];
-            startEdges.push({ act: ns, nextState: encState(1, ns, firstMl, 0), pen });
-            if (adjLeaveBefore) {
-              startEdges.push({ act: lastIdx, nextState: encState(1, lastIdx, firstMl, 0), pen: 0 });
-            }
-          }
-        }
-      } else {
-        startEdges.push({ act: 3, nextState: encState(0, 3, 10, 0), pen: 0 });
-        if (targetWorkingDays >= 1) {
-          for (const ns of [0, 1, 2]) {
-            startEdges.push({ act: ns, nextState: encState(1, ns, 5, 0), pen: 0 });
-          }
-        }
-      }
-
-      if (startEdges.length === 0) {
-        return { layers: [], feasible: false, maxNodes: 0, cAct: [], cNext: [] };
-      }
-
-      // Forward reachability sets: activeStates[d] for d = 1..daysCount
-      const activeStates: number[][] = Array.from({ length: daysCount + 1 }, () => []);
-      const seen = new Uint8Array(numStatesPerDay);
-      for (const e of startEdges) {
-        if (!seen[e.nextState]) {
-          seen[e.nextState] = 1;
-          activeStates[1].push(e.nextState);
-        }
-      }
-
-      const stepTransitions = (state: number): Array<{ act: number; nextState: number; pen: number }> => {
-        const sb = state & 1;
-        const t0 = state >> 1;
-        const ml = t0 % 13;
-        const tmp = (t0 - ml) / 13;
-        const sh = tmp % 4;
-        const w = (tmp - sh) / 4;
-        const out: Array<{ act: number; nextState: number; pen: number }> = [];
-
-        if (ml < 10) {
-          const isUnb = ml >= 5;
-          const len = isUnb ? ml - 4 : ml + 1;
-          if (len < 5 && w + 1 <= targetWorkingDays) {
-            out.push({ act: sh, nextState: encState(w + 1, sh, ml + 1, sb), pen: 0 });
-          }
-          if (len >= 3 || isUnb) {
-            out.push({ act: 3, nextState: encState(w, sh, 10, sb), pen: 0 });
-          } else if (allowShortBlock2 && len === 2 && sb === 0) {
-            out.push({ act: 3, nextState: encState(w, sh, 10, 1), pen: 25 });
-          }
-        } else {
-          const len = ml - 9;
-          if (len < 3) {
-            out.push({ act: 3, nextState: encState(w, sh, ml + 1, sb), pen: 0 });
-          }
-          if (w + 1 <= targetWorkingDays) {
-            if (sh === 3) {
-              for (const ns of [0, 1, 2]) {
-                out.push({ act: ns, nextState: encState(w + 1, ns, 0, sb), pen: 0 });
-              }
-            } else if (len >= (sh === 2 ? 2 : minNonNightRest)) {
-              const ns = NEXT_SH[sh];
-              const pen = sh !== 2 && len === 1 ? 15 : 0;
-              out.push({ act: ns, nextState: encState(w + 1, ns, 0, sb), pen });
-            }
-          }
-        }
-        return out;
-      };
-
-      for (let d = 1; d < daysCount; d++) {
-        seen.fill(0);
-        for (const st of activeStates[d]) {
-          for (const tr of stepTransitions(st)) {
-            if (!seen[tr.nextState]) {
-              seen[tr.nextState] = 1;
-              activeStates[d + 1].push(tr.nextState);
-            }
-          }
-        }
-      }
-
-      // Backward reachability filter from terminal states (w === targetWorkingDays at d = daysCount)
-      const reachNext = new Int32Array(numStatesPerDay).fill(-1);
-      let termIdx = 0;
-      for (const st of activeStates[daysCount]) {
-        const sb = st & 1;
-        const t0 = st >> 1;
-        const ml = t0 % 13;
-        const tmp = (t0 - ml) / 13;
-        const sh = tmp % 4;
-        const w = (tmp - sh) / 4;
-        if (w === targetWorkingDays && (sb === 0 || allowShortBlock2)) {
-          reachNext[st] = termIdx++;
-        }
-      }
-      if (termIdx === 0) {
-        return { layers: [], feasible: false, maxNodes: 0, cAct: [], cNext: [] };
-      }
-
-      const layers: DagEdge[][][] = new Array(daysCount);
-      const reachCur = new Int32Array(numStatesPerDay);
-      for (let d = daysCount - 1; d >= 1; d--) {
-        reachCur.fill(-1);
-        const dayLayer: DagEdge[][] = [];
-        for (const st of activeStates[d]) {
-          const nodeEdges: DagEdge[] = [];
-          for (const tr of stepTransitions(st)) {
-            const nxtIdx = reachNext[tr.nextState];
-            if (nxtIdx !== -1) {
-              nodeEdges.push({ act: tr.act, nextNode: nxtIdx, pen: tr.pen });
-            }
-          }
-          if (nodeEdges.length > 0) {
-            reachCur[st] = dayLayer.length;
-            dayLayer.push(nodeEdges);
-          }
-        }
-        if (dayLayer.length === 0) {
-          return { layers: [], feasible: false, maxNodes: 0, cAct: [], cNext: [] };
-        }
-        layers[d] = dayLayer;
-        reachNext.set(reachCur);
-      }
-
-      const rootEdges: DagEdge[] = [];
-      for (const e of startEdges) {
-        const nxtIdx = reachNext[e.nextState];
-        if (nxtIdx !== -1) {
-          rootEdges.push({ act: e.act, nextNode: nxtIdx, pen: e.pen });
-        }
-      }
-      if (rootEdges.length === 0) {
-        return { layers: [], feasible: false, maxNodes: 0, cAct: [], cNext: [] };
-      }
-      layers[0] = [rootEdges];
-      let maxNodes = 1;
-      const cAct: Int8Array[] = new Array(daysCount);
-      const cNext: Int32Array[] = new Array(daysCount);
-      for (let d = 0; d < daysCount; d++) {
-        const len = layers[d].length;
-        if (len > maxNodes) maxNodes = len;
-        cAct[d] = new Int8Array(len);
-        cNext[d] = new Int32Array(len);
-      }
-      return { layers, feasible: true, maxNodes, cAct, cNext };
-    };
-
-    const dayCostScratch = new Float64Array(daysCount * 4);
-    let dpNextBuf = new Float64Array(512);
-    let dpCurBuf = new Float64Array(512);
+    const csrBufs = createCsrDpBuffers(daysCount);
+    const dayCostScratch = csrBufs.dayCost;
 
     const solveBestPath = (
       dag: EmpDag,
@@ -1102,11 +855,10 @@ export function generateBalancedSchedule(
       empIdx?: number,
       preferMinRelax: boolean = false
     ): number[] => {
-      if (dag.maxNodes > dpNextBuf.length) {
-        dpNextBuf = new Float64Array(dag.maxNodes + 64);
-        dpCurBuf = new Float64Array(dag.maxNodes + 64);
-      }
       const usePref = empIdx !== undefined && empIdx === prefEmpIdx;
+      const cfg = getTierConfig(tier);
+      const allowN3 = cfg.allowNightOver2;
+      const allowGap = cfg.allowCoverageGapMA;
       for (let d = 0; d < daysCount; d++) {
         const m0 = otherM[d];
         const a0 = otherA[d] + fixedAfternoonCoverage[d];
@@ -1120,64 +872,27 @@ export function generateBalancedSchedule(
           (preferMinRelax && tier === 3 && (m0 === 0 || a0 < 2) ? 500 : 0);
         const rGapOff = preferMinRelax && tier === 3 && (m0 === 0 || a0 < 2) ? 500 : 0;
         dayCostScratch[base + 0] =
-          tierCovPenalty(m0, a0 + 1, n0, dw, tier) + (noise ? noise[base + 0] : 0) + (usePref ? prefDayBonus[base + 0] : 0) + rGapA;
+          fastTierCovPenalty(m0, a0 + 1, n0, dw, allowN3, allowGap) +
+          (noise ? noise[base + 0] : 0) +
+          (usePref ? prefDayBonus[base + 0] : 0) +
+          rGapA;
         dayCostScratch[base + 1] =
-          tierCovPenalty(m0 + 1, a0, n0, dw, tier) + (noise ? noise[base + 1] : 0) + (usePref ? prefDayBonus[base + 1] : 0) + rGapM;
+          fastTierCovPenalty(m0 + 1, a0, n0, dw, allowN3, allowGap) +
+          (noise ? noise[base + 1] : 0) +
+          (usePref ? prefDayBonus[base + 1] : 0) +
+          rGapM;
         dayCostScratch[base + 2] =
-          tierCovPenalty(m0, a0, n0 + 1, dw, tier) + (noise ? noise[base + 2] : 0) + (usePref ? prefDayBonus[base + 2] : 0) + rGapN;
+          fastTierCovPenalty(m0, a0, n0 + 1, dw, allowN3, allowGap) +
+          (noise ? noise[base + 2] : 0) +
+          (usePref ? prefDayBonus[base + 2] : 0) +
+          rGapN;
         dayCostScratch[base + 3] =
-          tierCovPenalty(m0, a0, n0, dw, tier) + (noise ? noise[base + 3] : 0) + (usePref ? prefDayBonus[base + 3] : 0) + rGapOff;
+          fastTierCovPenalty(m0, a0, n0, dw, allowN3, allowGap) +
+          (noise ? noise[base + 3] : 0) +
+          (usePref ? prefDayBonus[base + 3] : 0) +
+          rGapOff;
       }
-
-      const { layers, cAct: dpChoicesAct, cNext: dpChoicesNext } = dag;
-      const edgePenScale = preferMinRelax ? 30 : 1;
-
-      for (let d = daysCount - 1; d >= 0; d--) {
-        const layer = layers[d];
-        const nNodes = layer.length;
-        const cAct = dpChoicesAct[d];
-        const cNext = dpChoicesNext[d];
-        const base = d * 4;
-        const isLast = d === daysCount - 1;
-        const c0 = dayCostScratch[base + 0];
-        const c1 = dayCostScratch[base + 1];
-        const c2 = dayCostScratch[base + 2];
-        const c3 = dayCostScratch[base + 3];
-
-        for (let u = 0; u < nNodes; u++) {
-          const edges = layer[u];
-          const elen = edges.length;
-          let bestVal = Infinity;
-          let bestA = 3;
-          let bestV = 0;
-          for (let ei = 0; ei < elen; ei++) {
-            const edge = edges[ei];
-            const act = edge.act;
-            const actCost = act === 0 ? c0 : act === 1 ? c1 : act === 2 ? c2 : c3;
-            const vCost = isLast ? 0 : dpNextBuf[edge.nextNode];
-            const val = actCost + edge.pen * edgePenScale + vCost;
-            if (val < bestVal) {
-              bestVal = val;
-              bestA = act;
-              bestV = edge.nextNode;
-            }
-          }
-          dpCurBuf[u] = bestVal;
-          cAct[u] = bestA;
-          cNext[u] = bestV;
-        }
-        const tmp = dpNextBuf;
-        dpNextBuf = dpCurBuf;
-        dpCurBuf = tmp;
-      }
-
-      const path = new Array<number>(daysCount);
-      let curNode = 0;
-      for (let d = 0; d < daysCount; d++) {
-        path[d] = dpChoicesAct[d][curNode];
-        curNode = dpChoicesNext[d][curNode];
-      }
-      return path;
+      return solveCsrDagPath(dag, csrBufs, daysCount, preferMinRelax ? 30 : 1);
     };
 
     const buildRowsFromPaths = (paths: number[][]): Record<string, Record<string, string>> => {
@@ -1240,6 +955,9 @@ export function generateBalancedSchedule(
       dayWeights: Float64Array | null,
       tier: ComplianceTier
     ) => {
+      const cfg = getTierConfig(tier);
+      const allowN3 = cfg.allowNightOver2;
+      const allowGap = cfg.allowCoverageGapMA;
       let hard = 0;
       let total = 0;
       let weightedTotal = 0;
@@ -1248,9 +966,9 @@ export function generateBalancedSchedule(
         const a = aArr[d] + fixedAfternoonCoverage[d];
         const n = nArr[d];
         if (!isCoverageFeasibleForTier(m, a, n, tier)) hard++;
-        const baseP = tierCovPenalty(m, a, n, 1, tier);
+        const baseP = fastTierCovPenalty(m, a, n, 1, allowN3, allowGap);
         total += baseP;
-        weightedTotal += dayWeights ? tierCovPenalty(m, a, n, dayWeights[d], tier) : baseP;
+        weightedTotal += dayWeights ? fastTierCovPenalty(m, a, n, dayWeights[d], allowN3, allowGap) : baseP;
       }
       return { hard, total, weightedTotal };
     };
@@ -1456,10 +1174,6 @@ export function generateBalancedSchedule(
     };
 
     const solveIdealPrefPath = (dag: EmpDag, prefNoise: Float64Array | null = null): number[] => {
-      if (dag.maxNodes > dpNextBuf.length) {
-        dpNextBuf = new Float64Array(dag.maxNodes + 64);
-        dpCurBuf = new Float64Array(dag.maxNodes + 64);
-      }
       for (let d = 0; d < daysCount; d++) {
         const want = prefDayArr[d];
         const base = d * 4;
@@ -1468,51 +1182,7 @@ export function generateBalancedSchedule(
             (want && ACT_SHIFT[a] === want ? -1000 : 0) + (prefNoise ? prefNoise[base + a] : 0);
         }
       }
-      const { layers, cAct: dpChoicesAct, cNext: dpChoicesNext } = dag;
-      for (let d = daysCount - 1; d >= 0; d--) {
-        const layer = layers[d];
-        const nNodes = layer.length;
-        const cAct = dpChoicesAct[d];
-        const cNext = dpChoicesNext[d];
-        const base = d * 4;
-        const isLast = d === daysCount - 1;
-        const c0 = dayCostScratch[base + 0];
-        const c1 = dayCostScratch[base + 1];
-        const c2 = dayCostScratch[base + 2];
-        const c3 = dayCostScratch[base + 3];
-        for (let u = 0; u < nNodes; u++) {
-          const edges = layer[u];
-          const elen = edges.length;
-          let bestVal = Infinity;
-          let bestA = 3;
-          let bestV = 0;
-          for (let ei = 0; ei < elen; ei++) {
-            const edge = edges[ei];
-            const act = edge.act;
-            const actCost = act === 0 ? c0 : act === 1 ? c1 : act === 2 ? c2 : c3;
-            const vCost = isLast ? 0 : dpNextBuf[edge.nextNode];
-            const val = actCost + edge.pen + vCost;
-            if (val < bestVal) {
-              bestVal = val;
-              bestA = act;
-              bestV = edge.nextNode;
-            }
-          }
-          dpCurBuf[u] = bestVal;
-          cAct[u] = bestA;
-          cNext[u] = bestV;
-        }
-        const tmp = dpNextBuf;
-        dpNextBuf = dpCurBuf;
-        dpCurBuf = tmp;
-      }
-      const path = new Array<number>(daysCount);
-      let curNode = 0;
-      for (let d = 0; d < daysCount; d++) {
-        path[d] = dpChoicesAct[d][curNode];
-        curNode = dpChoicesNext[d][curNode];
-      }
-      return path;
+      return solveCsrDagPath(dag, csrBufs, daysCount, 1);
     };
     const evalPathPrefBonus = (path: number[]): number => {
       if (prefEmpIdx === -1) return 0;
@@ -1572,24 +1242,8 @@ export function generateBalancedSchedule(
       }
     };
 
-    const calcPathEdgePen = (dag: EmpDag, path: number[]): number => {
-      let penSum = 0;
-      let u = 0;
-      for (let d = 0; d < daysCount; d++) {
-        const edges = dag.layers[d][u];
-        const act = path[d];
-        let nextU = u;
-        for (let ei = 0; ei < edges.length; ei++) {
-          if (edges[ei].act === act) {
-            penSum += edges[ei].pen;
-            nextU = edges[ei].nextNode;
-            break;
-          }
-        }
-        u = nextU;
-      }
-      return penSum;
-    };
+    const calcPathEdgePen = (dag: EmpDag, path: number[]): number =>
+      calcCsrPathEdgePen(dag, path, daysCount);
 
     const calcTeamRelaxObj = (
       dags: EmpDag[],

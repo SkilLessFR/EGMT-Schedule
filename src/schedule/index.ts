@@ -11,6 +11,12 @@ export { hasMixedBlocks, getActiveTailBlock, getActiveTailRest } from './history
 export { minCostMatching, evaluateOffsetCost } from './costEvaluator';
 export { equalizeExactWorkingDays } from './equalizer';
 export { generateBalancedSchedule } from './generator';
+export {
+  createDeepAlignmentSession,
+  type DeepAlignmentSession,
+  type DeepAlignmentStepResult,
+  type DeepAlignmentBest
+} from './deepAlign';
 export { validateScheduleCompliance } from './validator';
 export { calculateAbsReadjustments } from './readjustment';
 export { exportRosterToExcelFile } from './excelExport';
