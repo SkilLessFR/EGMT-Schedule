@@ -12,6 +12,7 @@ export interface TierConfig {
   maxShortBlock3PerEmp: 0 | 1;
   allowNightOver2: boolean;
   allowCoverageGapMA: boolean;
+  allowEmergencyRotation?: boolean;
   budgetShare: number;
 }
 
@@ -80,6 +81,18 @@ const TIER_CONFIGS: Record<ComplianceTier, TierConfig> = {
     maxShortBlock3PerEmp: 1,
     allowNightOver2: true,
     allowCoverageGapMA: true,
+    budgetShare: 0.10,
+  },
+  5: {
+    tier: 5,
+    minRest: 2,
+    maxRest: 4,
+    maxRest4PerEmp: 2,
+    allowShortBlock3: true,
+    maxShortBlock3PerEmp: 1,
+    allowNightOver2: true,
+    allowCoverageGapMA: true,
+    allowEmergencyRotation: true,
     budgetShare: 0.10,
   },
 };

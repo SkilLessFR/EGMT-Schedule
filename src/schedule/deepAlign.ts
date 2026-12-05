@@ -231,11 +231,11 @@ export function createDeepAlignmentSession(
     rest4: number;
   }
 
-  const dagsByTier: Record<ComplianceTier, EmpDag[]> = { 0: [], 1: [], 2: [], 3: [] };
-  const dayActMasksByTier: Record<ComplianceTier, Uint8Array[]> = { 0: [], 1: [], 2: [], 3: [] };
-  const hasCapacityByTier: Record<ComplianceTier, boolean> = { 0: false, 1: false, 2: false, 3: false };
-  const tierDagMaxMatches: Record<ComplianceTier, number> = { 0: 0, 1: 0, 2: 0, 3: 0 };
-  const topStoianPathsByTier: Record<ComplianceTier, TopPrefPath[]> = { 0: [], 1: [], 2: [], 3: [] };
+  const dagsByTier: Partial<Record<ComplianceTier, EmpDag[]>> = { 0: [], 1: [], 2: [], 3: [] };
+  const dayActMasksByTier: Partial<Record<ComplianceTier, Uint8Array[]>> = { 0: [], 1: [], 2: [], 3: [] };
+  const hasCapacityByTier: Partial<Record<ComplianceTier, boolean>> = { 0: false, 1: false, 2: false, 3: false };
+  const tierDagMaxMatches: Partial<Record<ComplianceTier, number>> = { 0: 0, 1: 0, 2: 0, 3: 0 };
+  const topStoianPathsByTier: Partial<Record<ComplianceTier, TopPrefPath[]>> = { 0: [], 1: [], 2: [], 3: [] };
 
   let rngState = (baseSeed ^ 0x9e3779b9) >>> 0;
   const nextRand = (): number => {

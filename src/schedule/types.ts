@@ -25,6 +25,8 @@ export interface ScheduleBuilderOptions {
   timeBudgetMs?: number;
   minTier?: ComplianceTier;
   maxTier?: ComplianceTier;
+  /** When true, allows Tier 5 emergency rotation relaxations if Tiers 0–3 cannot cover. */
+  allowEmergencyTier?: boolean;
   preferredEmployeeSchedule?: {
     employee: string;
     shifts: Record<string, string>;

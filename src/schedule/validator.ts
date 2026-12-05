@@ -454,10 +454,24 @@ export function validateScheduleCompliance(
 
         if (absH8Count === 0) {
           if (cur.primaryShift !== expectedNext) {
-            empViolations.push(
-              `Shift sequence violation on ${isoAt(cur.start)}: expected ${expectedNext} after ${prev.primaryShift}, got ${cur.primaryShift}`
-            );
-            mixedBlockViolationCount++;
+            const isRepeatNight = prev.primaryShift === 'N' && cur.primaryShift === 'N';
+            if (tier === 5 && !isRepeatNight) {
+              const isRepeat = cur.primaryShift === prev.primaryShift;
+              options?.relaxations?.push({
+                tier: 5,
+                rule: isRepeat ? 'EMERGENCY_REPEAT_SHIFT' : 'EMERGENCY_ROTATION',
+                isoDate: isoAt(cur.start),
+                employee: emp,
+                note: isRepeat
+                  ? `${emp} repeats ${cur.primaryShift} block on ${isoAt(cur.start)} (Emergency Tier 5)`
+                  : `${emp} emergency rotation ${prev.primaryShift} → ${cur.primaryShift} on ${isoAt(cur.start)} (Tier 5)`
+              });
+            } else {
+              empViolations.push(
+                `Shift sequence violation on ${isoAt(cur.start)}: expected ${expectedNext} after ${prev.primaryShift}, got ${cur.primaryShift}`
+              );
+              mixedBlockViolationCount++;
+            }
           }
         } else {
           const isSame = cur.primaryShift === prev.primaryShift;

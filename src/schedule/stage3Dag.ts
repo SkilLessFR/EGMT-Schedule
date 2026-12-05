@@ -57,7 +57,8 @@ export function buildStage3EmpDag(
   maxShort3: number,
   adjLeaveBefore: boolean,
   maxRest4: number = 2,
-  histRestHasLeave: boolean = false
+  histRestHasLeave: boolean = false,
+  allowEmergencyRotation: boolean = false
 ): EmpDag {
   const maxRest = maxRest4 > 0 ? 4 : 3;
   const s3Stride = Math.max(1, maxShort3 + 1);
@@ -144,6 +145,15 @@ export function buildStage3EmpDag(
         if (adjLeaveBefore) {
           startEdges.push({ act: lastIdx, nextState: encState(1, lastIdx, firstMl, 0, 0), pen: 0, softPen: 0 });
         }
+        if (allowEmergencyRotation) {
+          for (const alt of [0, 1, 2]) {
+            if (alt === ns) continue;
+            if (alt === lastIdx && lastIdx === 2) continue; // Never N -> N
+            if (alt === lastIdx && adjLeaveBefore) continue;
+            const emSoft = alt === lastIdx ? 5000 : 2500;
+            startEdges.push({ act: alt, nextState: encState(1, alt, firstMl, 0, 0), pen, softPen: emSoft });
+          }
+        }
       }
     }
   } else {
@@ -222,6 +232,14 @@ export function buildStage3EmpDag(
           const ns = NEXT_SH[sh];
           const pen = sh !== 2 && len === 1 ? 250 : 0;
           out.push({ act: ns, nextState: encState(w + 1, ns, 0, s3, r4), pen, softPen: 0 });
+          if (allowEmergencyRotation) {
+            for (const alt of [0, 1, 2]) {
+              if (alt === ns) continue;
+              if (alt === sh && sh === 2) continue; // Never N -> N
+              const emSoft = alt === sh ? 5000 : 2500;
+              out.push({ act: alt, nextState: encState(w + 1, alt, 0, s3, r4), pen, softPen: emSoft });
+            }
+          }
         }
       }
     }

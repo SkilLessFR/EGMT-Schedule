@@ -80,6 +80,7 @@ function isBetterForMode(
   if (!a.compliant && a.hardViolationCount !== b.hardViolationCount) {
     return a.hardViolationCount < b.hardViolationCount;
   }
+  if ((a.tier === 5) !== (b.tier === 5)) return a.tier !== 5;
 
   if (mode === 'count') {
     const aGap = a.tier === 3;
@@ -798,7 +799,7 @@ export function createHardThinkingSession(
       }
 
       const iterSeed = ((baseSeed + iterIndex * 7919) % 900000) + 1000;
-      const maxTier: ComplianceTier = best && best.compliant ? best.tier : 3;
+      const maxTier: ComplianceTier = best && best.compliant ? best.tier : 5;
       const deeperBudgetMs = best && best.compliant && best.tier === 0 ? 1800 : 3000;
 
       const res = generateBalancedSchedule(roster, targetYear, targetMonth, {
@@ -806,6 +807,7 @@ export function createHardThinkingSession(
         seed: iterSeed,
         targetWorkingDays,
         maxTier,
+        allowEmergencyTier: true,
         timeBudgetMs: deeperBudgetMs
       });
 

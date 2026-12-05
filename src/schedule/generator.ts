@@ -68,8 +68,9 @@ export function generateBalancedSchedule(
   const startTimeMs = performance.now();
   const timeBudgetMs = options.timeBudgetMs ?? 8000;
   const minTier: ComplianceTier = options.minTier ?? 0;
-  const maxTier: ComplianceTier = options.maxTier ?? 3;
-  const activeTiers: ComplianceTier[] = ([0, 1, 2, 3] as ComplianceTier[]).filter(
+  const maxTier: ComplianceTier = options.maxTier ?? (options.allowEmergencyTier ? 5 : 3);
+  const baseTiers: ComplianceTier[] = options.allowEmergencyTier ? [0, 1, 2, 3, 5] : [0, 1, 2, 3];
+  const activeTiers: ComplianceTier[] = baseTiers.filter(
     (t) => t >= minTier && t <= maxTier
   );
   if (activeTiers.length === 0) activeTiers.push(maxTier);
@@ -158,7 +159,9 @@ export function generateBalancedSchedule(
       targetWorkingDays,
       seed,
       options.preferredEmployeeSchedule,
-      options.alignmentMode
+      options.alignmentMode,
+      options.excludedEmployees ?? [],
+      !!options.allowEmergencyTier
     );
 
     const finalRows: Record<string, Record<string, string>> = {};
@@ -847,7 +850,8 @@ export function generateBalancedSchedule(
       maxShort3: number,
       adjLeaveBefore: boolean,
       maxRest4: number = 2,
-      histRestHasLeave: boolean = false
+      histRestHasLeave: boolean = false,
+      allowEmergencyRotation: boolean = false
     ): EmpDag =>
       buildStage3EmpDag(
         history,
@@ -857,7 +861,8 @@ export function generateBalancedSchedule(
         maxShort3,
         adjLeaveBefore,
         maxRest4,
-        histRestHasLeave
+        histRestHasLeave,
+        allowEmergencyRotation
       );
 
     const csrBufs = createCsrDpBuffers(daysCount);
@@ -1437,7 +1442,8 @@ export function generateBalancedSchedule(
           cfg.maxShortBlock3PerEmp,
           adjLeaveBefore,
           cfg.maxRest4PerEmp,
-          histRestHasLeave
+          histRestHasLeave,
+          !!cfg.allowEmergencyRotation
         )
       );
       if (dags.some((g) => !g.feasible)) {

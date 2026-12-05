@@ -88,7 +88,8 @@ function calculateAbsReadjustmentsCore(
   targetWorkingDays: number,
   variantSeed: number = 0,
   preferredEmployeeSchedule?: { employee: string; shifts: Record<string, string> },
-  alignmentMode: 'normal' | 'strict' | 'deep' = 'normal'
+  alignmentMode: 'normal' | 'strict' | 'deep' = 'normal',
+  allowEmergencyTier: boolean = false
 ): ReadjustmentProposal {
   // Deep clone helper
   const cloneRows = (src: Record<string, Record<string, string>>) => {
@@ -748,9 +749,9 @@ function calculateAbsReadjustmentsCore(
   // ---------------------------------------------------------------------------
   if (currentValidation.totalViolations > 0 && rotatingEmployees.length > 0) {
     const s5StartMs = performance.now();
-    const s5BudgetMs = 4500;
+    const s5BudgetMs = allowEmergencyTier ? 5500 : 4500;
     let s5DeadlineMs = s5StartMs + s5BudgetMs - 100;
-    const absTiers: ComplianceTier[] = [0, 1, 2, 3];
+    const absTiers: ComplianceTier[] = allowEmergencyTier ? [0, 1, 2, 3, 5] : [0, 1, 2, 3];
     const daysCount = dateColumns.length;
     const isFreshBlankSeed = isBlankSeedRows(rows, rotatingEmployees, dateColumns);
     const GEN_NEXT = DAG_NEXT_SHIFT_ACT;
@@ -835,7 +836,8 @@ function calculateAbsReadjustmentsCore(
       empIdx: number,
       minNonNightRest: number,
       maxShort3: number,
-      lockMode: 'globalPre' | 'empPre' | 'none'
+      lockMode: 'globalPre' | 'empPre' | 'none',
+      allowEmergencyRotation: boolean = false
     ): GenDag => {
       const origCodes = dateColumns.map(({ isoDate }) => shiftKey(rows[emp]?.[isoDate] ?? 'OFF'));
       const origActs = origCodes.map((c) => shToGen(c));
@@ -978,6 +980,15 @@ function calculateAbsReadjustmentsCore(
             if (adjLeaveBefore && allowed0.includes(lastIdx)) {
               startEdges.push({ act: lastIdx, nextState: enc(1, lastIdx, firstMl, 0, 0, 0), ...edgePens(0, lastIdx, 0), softPen: 0 });
             }
+            if (allowEmergencyRotation) {
+              for (const alt of [0, 1, 2]) {
+                if (alt === ns || !allowed0.includes(alt)) continue;
+                if (alt === lastIdx && lastIdx === 2) continue; // Never N -> N
+                if (alt === lastIdx && adjLeaveBefore) continue;
+                const emSoft = alt === lastIdx ? 5000 : 2500;
+                startEdges.push({ act: alt, nextState: enc(1, alt, firstMl, 0, 0, 0), ...edgePens(0, alt, rPen + emSoft), softPen: emSoft });
+              }
+            }
           }
         }
       } else {
@@ -1083,6 +1094,16 @@ function calculateAbsReadjustmentsCore(
               }
               if (prevWasLeave && allowed.includes(sh)) {
                 out.push({ act: sh, nextState: enc(w + 1, sh, nextMlStart, 0, r4, sb), ...edgePens(d, sh, 0), softPen: 0 });
+              }
+              if (allowEmergencyRotation) {
+                const rPen = sh !== 2 && restLen === 1 && !prevWasLeave ? 250 : 0;
+                for (const alt of [0, 1, 2]) {
+                  if (alt === ns || !allowed.includes(alt)) continue;
+                  if (alt === sh && sh === 2) continue; // Never N -> N
+                  if (alt === sh && prevWasLeave) continue;
+                  const emSoft = alt === sh ? 5000 : 2500;
+                  out.push({ act: alt, nextState: enc(w + 1, alt, nextMlStart, 0, r4, sb), ...edgePens(d, alt, rPen + emSoft), softPen: emSoft });
+                }
               }
             }
           }
@@ -1672,17 +1693,18 @@ function calculateAbsReadjustmentsCore(
         );
 
         let fallbackToNoneCount = 0;
+        const emRot = !!cfg.allowEmergencyRotation;
         const dags: GenDag[] = solverEmps.map((emp, eIdx) => {
           if (fixedMaEmps.includes(emp)) return buildTirGenDag(emp);
-          let dg = buildGeneralDag(emp, eIdx, passMinRest, cfg.maxShortBlock3PerEmp, lockMode);
+          let dg = buildGeneralDag(emp, eIdx, passMinRest, cfg.maxShortBlock3PerEmp, lockMode, emRot);
           if (!dg.feasible && lockMode === 'globalPre') {
-            dg = buildGeneralDag(emp, eIdx, passMinRest, cfg.maxShortBlock3PerEmp, 'empPre');
+            dg = buildGeneralDag(emp, eIdx, passMinRest, cfg.maxShortBlock3PerEmp, 'empPre', emRot);
             if (!dg.feasible) {
-              dg = buildGeneralDag(emp, eIdx, passMinRest, cfg.maxShortBlock3PerEmp, 'none');
+              dg = buildGeneralDag(emp, eIdx, passMinRest, cfg.maxShortBlock3PerEmp, 'none', emRot);
               fallbackToNoneCount++;
             }
           } else if (!dg.feasible && lockMode === 'empPre') {
-            dg = buildGeneralDag(emp, eIdx, passMinRest, cfg.maxShortBlock3PerEmp, 'none');
+            dg = buildGeneralDag(emp, eIdx, passMinRest, cfg.maxShortBlock3PerEmp, 'none', emRot);
             fallbackToNoneCount++;
           }
           return dg;
@@ -2293,7 +2315,8 @@ export function calculateAbsReadjustments(
   variantSeed: number = 0,
   preferredEmployeeSchedule?: { employee: string; shifts: Record<string, string> },
   alignmentMode: 'normal' | 'strict' | 'deep' = 'normal',
-  excludedEmployees: string[] = []
+  excludedEmployees: string[] = [],
+  allowEmergencyTier: boolean = false
 ): ReadjustmentProposal {
   const excludedSet = new Set(excludedEmployees);
   const solverRows: Record<string, Record<string, string>> = {};
@@ -2310,7 +2333,8 @@ export function calculateAbsReadjustments(
     targetWorkingDays,
     variantSeed,
     preferredEmployeeSchedule,
-    alignmentMode
+    alignmentMode,
+    allowEmergencyTier
   );
 
   const updatedRows: Record<string, Record<string, string>> = {};
@@ -2318,7 +2342,7 @@ export function calculateAbsReadjustments(
     updatedRows[emp] = excludedSet.has(emp) ? { ...rows[emp] } : proposal.updatedRows[emp] ?? { ...rows[emp] };
   }
 
-  // Tier 3 is the loosest legal tier: any violation it still reports is a hard-rule breach.
+  const checkTier: ComplianceTier = allowEmergencyTier && proposal.tier === 5 ? 5 : 3;
   const hardRep = validateScheduleCompliance(
     updatedRows,
     dateColumns,
@@ -2327,7 +2351,7 @@ export function calculateAbsReadjustments(
     targetMonth,
     targetWorkingDays,
     excludedEmployees,
-    { tier: 3 }
+    { tier: checkTier }
   );
   const needsManualReview = hardRep.totalViolations > 0;
   const forcedOneDayRests: Array<{ employee: string; isoDate: string }> = [];
