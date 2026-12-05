@@ -471,9 +471,10 @@ export function validateScheduleCompliance(
         }
       }
 
-      // H8: Pure-OFF rest > 3 consecutive days (rest containing ABS/H8/CM exempt)
+      // H8: Pure-OFF rest 2..4 consecutive days (4-day rests capped at maxRest4PerEmp per month; rest containing ABS/H8/CM exempt)
       {
         let rStart = -1;
+        let pureRest4Count = 0;
         for (let i = 0; i <= totalLen; i++) {
           const nonWork = i < totalLen && !WORK_SHIFTS.has(seq[i]);
           if (nonWork && rStart === -1) rStart = i;
@@ -485,10 +486,21 @@ export function validateScheduleCompliance(
                 .slice(rStart, rEnd + 1)
                 .some((s) => LEAVE_OR_SPLIT_CODES.has(s));
               if (!hasLeave) {
-                empViolations.push(
-                  `Rest period exceeded 3 days on ${isoAt(Math.max(histLen, rStart))} (${rLen} days: ${isoAt(rStart)}..${isoAt(rEnd)})`
-                );
-                excessiveRestViolationCount++;
+                const restIso = isoAt(Math.max(histLen, rStart));
+                if (rLen > tierConfig.maxRest) {
+                  empViolations.push(
+                    `Rest period exceeded ${tierConfig.maxRest} days on ${restIso} (${rLen} days: ${isoAt(rStart)}..${isoAt(rEnd)})`
+                  );
+                  excessiveRestViolationCount++;
+                } else if (rLen === 4) {
+                  pureRest4Count++;
+                  if (pureRest4Count > tierConfig.maxRest4PerEmp) {
+                    empViolations.push(
+                      `${emp} exceeded maximum of ${tierConfig.maxRest4PerEmp} four-day rest periods on ${restIso} (${pureRest4Count} found)`
+                    );
+                    excessiveRestViolationCount++;
+                  }
+                }
               }
             }
             rStart = -1;
@@ -496,52 +508,59 @@ export function validateScheduleCompliance(
         }
       }
 
-      // Tier 0 & Tier 2: Rotating work block lengths (3..5; exempt tail, !hasHistory Day-1, adjacent to ABS/H8/CM)
-      let twoDayBlocksCount = 0;
-      for (const blk of workBlocks) {
-        if (blk.end < histLen) continue;
-        const isTrailingAtMonthEnd = blk.end === totalLen - 1;
-        const isDay1NoHistory = !hasHistory && blk.start === histLen;
-        const adjBefore = blk.start > 0 && LEAVE_OR_SPLIT_CODES.has(seq[blk.start - 1]);
-        const adjAfter = blk.end + 1 < totalLen && LEAVE_OR_SPLIT_CODES.has(seq[blk.end + 1]);
-        const isExempt = isTrailingAtMonthEnd || isDay1NoHistory || adjBefore || adjAfter;
+      // Rotating work block lengths: 4..5 in Tier 0; max 1x 3-day block (SHORT_BLOCK_3) in Tier 1+; never 1 or 2 days
+      // Exempt: trailing partial block at month end, Day-1 block with no history, or block split by ABS/H8/CM
+      {
+        let shortBlock3Count = 0;
+        for (const blk of workBlocks) {
+          if (blk.end < histLen - 1 || (!hasHistory && blk.end < histLen)) continue;
+          const isTrailingAtMonthEnd = blk.end === totalLen - 1;
+          const isDay1NoHistory = !hasHistory && blk.start === histLen;
+          const isTruncatedShortHist = blk.start === 0 && histLen < 4;
+          const adjBefore = blk.start > 0 && LEAVE_OR_SPLIT_CODES.has(seq[blk.start - 1]);
+          const adjAfter = blk.end + 1 < totalLen && LEAVE_OR_SPLIT_CODES.has(seq[blk.end + 1]);
+          const isExempt =
+            isTrailingAtMonthEnd || isDay1NoHistory || isTruncatedShortHist || adjBefore || adjAfter;
 
-        if (!isExempt && blk.len < 3) {
-          const blockIso = isoAt(Math.max(histLen, blk.start));
-          if (blk.len === 1) {
-            empViolations.push(
-              `Short work block (${blk.primaryShift}, 1 day) starting ${blockIso}: 1-day blocks are not allowed`
-            );
-            streakViolationCount++;
-          } else if (blk.len === 2) {
-            twoDayBlocksCount++;
-            if (twoDayBlocksCount <= 1) {
-              const note = `${emp} has 2-day work block (${blk.primaryShift}) at ${isoAt(blk.start)}..${isoAt(blk.end)}`;
-              if (tierConfig.allowShortBlock2) {
+          if (!isExempt && blk.len < 4) {
+            const blockIso = isoAt(Math.max(histLen, blk.start));
+            if (blk.len === 1) {
+              empViolations.push(
+                `Short work block (${blk.primaryShift}, 1 day) starting ${blockIso}: 1-day blocks are not allowed`
+              );
+              streakViolationCount++;
+            } else if (blk.len === 2) {
+              empViolations.push(
+                `Short work block (${blk.primaryShift}, 2 days) starting ${blockIso}: 2-day blocks are not allowed`
+              );
+              streakViolationCount++;
+            } else if (blk.len === 3) {
+              shortBlock3Count++;
+              if (tierConfig.allowShortBlock3 && shortBlock3Count <= tierConfig.maxShortBlock3PerEmp) {
                 options?.relaxations?.push({
-                  tier: 2,
-                  rule: 'SHORT_BLOCK_2',
+                  tier: 1,
+                  rule: 'SHORT_BLOCK_3',
                   isoDate: blockIso,
                   employee: emp,
-                  note,
+                  note: `${emp} has 3-day work block (${blk.primaryShift}) at ${isoAt(blk.start)}..${isoAt(blk.end)}`,
                 });
+              } else if (!tierConfig.allowShortBlock3) {
+                empViolations.push(
+                  `Short work block (${blk.primaryShift}, 3 days) starting ${blockIso}: 3-day work blocks require Tier 1+ (SHORT_BLOCK_3)`
+                );
+                streakViolationCount++;
               } else {
                 empViolations.push(
-                  `Short work block (${blk.primaryShift}, 2 days) starting ${blockIso}: internal blocks require 3-5 consecutive days`
+                  `Short work block (${blk.primaryShift}, 3 days) starting ${blockIso}: exceeded max ${tierConfig.maxShortBlock3PerEmp} three-day work block per employee (${shortBlock3Count} found)`
                 );
                 streakViolationCount++;
               }
-            } else {
-              empViolations.push(
-                `${emp} has ${twoDayBlocksCount} two-day work blocks in month (max 1 in Tier 2) at ${isoAt(blk.start)}..${isoAt(blk.end)}`
-              );
-              streakViolationCount++;
             }
           }
         }
       }
 
-      // Tier 0 vs Tier 1+: 1-day pure-OFF rest between non-Night blocks (SHORT_REST_1)
+      // Hard rule across all tiers: 1-day pure-OFF rest is never allowed (minimum rest is 2 days)
       for (let b = 1; b < workBlocks.length; b++) {
         const prev = workBlocks[b - 1];
         const cur = workBlocks[b];
@@ -549,19 +568,30 @@ export function validateScheduleCompliance(
         const gap = seq.slice(prev.end + 1, cur.start);
         if (gap.length === 1 && !LEAVE_OR_SPLIT_CODES.has(gap[0]) && prev.primaryShift !== 'N') {
           const restIso = isoAt(Math.max(histLen, prev.end + 1));
-          const note = `${emp} has 1-day OFF rest on ${isoAt(prev.end + 1)} between ${prev.primaryShift} and ${cur.primaryShift}`;
-          if (tierConfig.minRest <= 1) {
-            options?.relaxations?.push({
-              tier: 1,
-              rule: 'SHORT_REST_1',
-              isoDate: restIso,
-              employee: emp,
-              note,
-            });
-          } else {
-            empViolations.push(note);
-            nightRestViolationCount++;
+          empViolations.push(
+            `${emp} has 1-day OFF rest on ${restIso} between ${prev.primaryShift} and ${cur.primaryShift} (minimum rest is 2 days)`
+          );
+          nightRestViolationCount++;
+        }
+      }
+
+      // Rolling 7-day weekly-work-cap / weekly-rest rule within the target month: max 5 working shifts in any 7 consecutive days
+      let inWeeklyCapRun = false;
+      for (let endIdx = histLen + 6; endIdx < seq.length; endIdx++) {
+        let workIn7 = 0;
+        for (let k = endIdx - 6; k <= endIdx; k++) {
+          if (WORK_SHIFTS.has(seq[k])) workIn7++;
+        }
+        if (workIn7 > 5) {
+          if (!inWeeklyCapRun) {
+            empViolations.push(
+              `${emp}: ${workIn7} working shifts in rolling 7-day window ending ${isoAt(endIdx)} (max 5 shifts / weekly rest required)`
+            );
+            streakViolationCount++;
+            inWeeklyCapRun = true;
           }
+        } else {
+          inWeeklyCapRun = false;
         }
       }
     }

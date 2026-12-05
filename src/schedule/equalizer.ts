@@ -118,6 +118,17 @@ export function equalizeExactWorkingDays(
     return shortRests;
   };
 
+  const countShort3Blocks = (emp: string): number => {
+    const { empHistory, blocks } = getBlocks(emp);
+    const isUnboundedStart = empHistory.length === 0;
+    let short3 = 0;
+    for (let i = 0; i < blocks.length - 1; i++) {
+      if (i === 0 && isUnboundedStart) continue;
+      if (blocks[i].type === 'WORK' && blocks[i].len === 3) short3++;
+    }
+    return short3;
+  };
+
   const isEmpValid = (emp: string) => {
     const { empHistory, empMonthShifts, activeTailWork, activeTailRest, full, blocks } = getBlocks(emp);
     const hasHistory = empHistory.length > 0;
@@ -449,6 +460,7 @@ export function equalizeExactWorkingDays(
       for (const dEmp of deficit) {
         let bestMove: { isoDate: string; cand: 'M' | 'A' | 'N'; score: number } | null = null;
         const prevShortRests = countShortRests(dEmp);
+        const prevShort3 = countShort3Blocks(dEmp);
 
         const counts: Record<string, number> = { M: 0, A: 0, N: 0 };
         dateColumns.forEach(({ isoDate: dIso }) => {
@@ -490,7 +502,8 @@ export function equalizeExactWorkingDays(
                 (cand === 'M' && dayCov.rotM < 1);
               const newShortRests = countShortRests(dEmp);
               const shortRestPenalty = Math.max(0, newShortRests - prevShortRests) * 100;
-              const score = (fixesDeficit ? -1000 : 0) + shortRestPenalty + spread;
+              const short3Delta = (countShort3Blocks(dEmp) - prevShort3) * 25;
+              const score = (fixesDeficit ? -1000 : 0) + shortRestPenalty + short3Delta + spread;
               if (!bestMove || score < bestMove.score) {
                 bestMove = { isoDate, cand, score };
               }
@@ -700,6 +713,7 @@ export function equalizeExactWorkingDays(
       let bestDropIso: string | null = null;
       let bestDropScore = Infinity;
       const prevShortRests = countShortRests(sEmp);
+      const prevShort3 = countShort3Blocks(sEmp);
 
       for (let i = 0; i < dateColumns.length; i++) {
         const isoDate = dateColumns[i].isoDate;
@@ -713,8 +727,9 @@ export function equalizeExactWorkingDays(
           rows[sEmp][isoDate] = 'OFF';
           if (isEmpValid(sEmp)) {
             const shortRestDelta = Math.max(0, countShortRests(sEmp) - prevShortRests);
+            const short3Delta = Math.max(0, countShort3Blocks(sEmp) - prevShort3);
             const surplusMargin = count - minAllowed;
-            const score = shortRestDelta * 100 - surplusMargin;
+            const score = shortRestDelta * 100 + short3Delta * 25 - surplusMargin;
             if (score < bestDropScore) {
               bestDropScore = score;
               bestDropIso = isoDate;

@@ -5,8 +5,11 @@ export type { ComplianceTier, RelaxableRule, RelaxationRecord };
 
 export interface TierConfig {
   tier: ComplianceTier;
-  minRest: 2 | 1;
-  allowShortBlock2: boolean;
+  minRest: 2;
+  maxRest: 4;
+  maxRest4PerEmp: 2;
+  allowShortBlock3: boolean;
+  maxShortBlock3PerEmp: 0 | 1;
   allowNightOver2: boolean;
   allowCoverageGapMA: boolean;
   budgetShare: number;
@@ -38,31 +41,43 @@ const TIER_CONFIGS: Record<ComplianceTier, TierConfig> = {
   0: {
     tier: 0,
     minRest: 2,
-    allowShortBlock2: false,
+    maxRest: 4,
+    maxRest4PerEmp: 2,
+    allowShortBlock3: false,
+    maxShortBlock3PerEmp: 0,
     allowNightOver2: false,
     allowCoverageGapMA: false,
-    budgetShare: 0.45,
+    budgetShare: 0.35,
   },
   1: {
     tier: 1,
-    minRest: 1,
-    allowShortBlock2: false,
+    minRest: 2,
+    maxRest: 4,
+    maxRest4PerEmp: 2,
+    allowShortBlock3: true,
+    maxShortBlock3PerEmp: 1,
     allowNightOver2: false,
     allowCoverageGapMA: false,
-    budgetShare: 0.25,
+    budgetShare: 0.35,
   },
   2: {
     tier: 2,
-    minRest: 1,
-    allowShortBlock2: true,
+    minRest: 2,
+    maxRest: 4,
+    maxRest4PerEmp: 2,
+    allowShortBlock3: true,
+    maxShortBlock3PerEmp: 1,
     allowNightOver2: true,
     allowCoverageGapMA: false,
     budgetShare: 0.20,
   },
   3: {
     tier: 3,
-    minRest: 1,
-    allowShortBlock2: true,
+    minRest: 2,
+    maxRest: 4,
+    maxRest4PerEmp: 2,
+    allowShortBlock3: true,
+    maxShortBlock3PerEmp: 1,
     allowNightOver2: true,
     allowCoverageGapMA: true,
     budgetShare: 0.10,

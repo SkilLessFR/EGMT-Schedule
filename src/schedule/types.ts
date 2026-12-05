@@ -105,6 +105,12 @@ export interface ReadjustmentProposal {
   validation: ScheduleValidationReport;
   tier?: ComplianceTier;
   relaxations?: RelaxationRecord[];
+  /** True when the result breaks any hard rule (anything beyond Tier 3's "M or A short by 1"). */
+  needsManualReview?: boolean;
+  /** Hard-rule violations remaining in updatedRows (empty when needsManualReview is false). */
+  hardViolations?: string[];
+  /** 1-day OFF rests the solver could not avoid with minRest = 2 (employee + date). */
+  forcedOneDayRests?: Array<{ employee: string; isoDate: string }>;
 }
 
 export interface GeneratedScheduleResult {

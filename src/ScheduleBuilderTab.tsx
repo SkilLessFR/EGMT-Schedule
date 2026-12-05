@@ -26,6 +26,7 @@ import type { RosterData } from './types';
 import {
   generateBalancedSchedule,
   createDeepAlignmentSession,
+  createHardThinkingSession,
   validateScheduleCompliance,
   calculateAbsReadjustments,
   exportRosterToExcelFile,
@@ -38,10 +39,10 @@ import {
   FIXED_WEEKDAY_MA_EMPLOYEES,
   type ComplianceTier,
   type RelaxationRecord,
-  type ScheduleBuilderOptions,
   type GeneratedScheduleResult,
   type ScheduleValidationReport,
-  type ReadjustmentProposal
+  type ReadjustmentProposal,
+  type MilpWeightMode
 } from './schedule';
 import { shiftKey, shiftColors, shiftSolid, initials, GLASS_CARD } from './scheduleUtils';
 import { getTierConfig } from './relaxation';
@@ -322,13 +323,8 @@ export default function ScheduleBuilderTab({
     initialSchedule?.seed ?? Math.floor(Math.random() * 999999)
   );
   const [appliedNotification, setAppliedNotification] = useState<string | null>(null);
-  const [stricterStatusNote, setStricterStatusNote] = useState<{
-    kind: 'success' | 'info';
-    message: string;
-  } | null>(null);
   const [isRelaxationsOpen, setIsRelaxationsOpen] = useState<boolean>(true);
   const [showAllWarnings, setShowAllWarnings] = useState<boolean>(false);
-  const [isTryingStricter, setIsTryingStricter] = useState<boolean>(false);
   const [excludedEmployees, setExcludedEmployees] = useState<Set<string>>(
     () => new Set(initialSchedule?.excludedEmployees ?? [])
   );
@@ -349,6 +345,8 @@ export default function ScheduleBuilderTab({
   // Girlfriend schedule alignment state (exclusively for Alexandru Stoian)
   const gfFileInputRef = useRef<HTMLInputElement>(null);
   const deepAlignAbortRef = useRef(false);
+  const hardThinkAbortRef = useRef(false);
+  const hardThinkAbortCtlRef = useRef<AbortController | null>(null);
   const [gfSchedule, setGfSchedule] = useState<{
     shiftsByDate: Record<string, ParsedGfShift>;
     fileName: string;
@@ -358,6 +356,10 @@ export default function ScheduleBuilderTab({
   const [isParsingGf, setIsParsingGf] = useState(false);
   const [isDeepAligning, setIsDeepAligning] = useState(false);
   const [deepIterationsInput, setDeepIterationsInput] = useState<string>('25');
+  const [isHardThinking, setIsHardThinking] = useState(false);
+  const [hardThinkIterationsInput, setHardThinkIterationsInput] = useState<string>('25');
+  const [hardThinkWeightMode, setHardThinkWeightMode] = useState<MilpWeightMode>('count');
+  const [hardThinkNote, setHardThinkNote] = useState<string | null>(null);
   const [gfError, setGfError] = useState<string | null>(null);
   const [gfAlignNote, setGfAlignNote] = useState<string | null>(null);
 
@@ -412,7 +414,9 @@ export default function ScheduleBuilderTab({
       targetMonth,
       targetWorkingDays,
       seed,
-      preferredSpec
+      preferredSpec,
+      'normal',
+      Array.from(excludedEmployees)
     );
     setReadjustProposal(proposal);
     setReadjustSeed(seed);
@@ -531,7 +535,6 @@ export default function ScheduleBuilderTab({
         readjustProposal.relaxations
       )
     );
-    setStricterStatusNote(null);
     setIsReadjustModalOpen(false);
     setAppliedNotification(`Applied ${readjustProposal.adjustments.length} shift readjustments to cover ABS!`);
     setTimeout(() => setAppliedNotification(null), 4000);
@@ -698,7 +701,6 @@ export default function ScheduleBuilderTab({
       rosterOverride: RosterData | null = roster
     ) => {
       setIsGenerating(true);
-      setStricterStatusNote(null);
       setShowAllWarnings(false);
       setTimeout(() => {
         if (isHistoricalMonthInRoster(rosterOverride, y, m)) {
@@ -731,12 +733,17 @@ export default function ScheduleBuilderTab({
 
   useEffect(() => {
     deepAlignAbortRef.current = true;
+    hardThinkAbortRef.current = true;
+    hardThinkAbortCtlRef.current?.abort();
     setGfAlignNote(null);
+    setHardThinkNote(null);
   }, [targetYear, targetMonth, roster]);
 
   useEffect(() => {
     return () => {
       deepAlignAbortRef.current = true;
+      hardThinkAbortRef.current = true;
+      hardThinkAbortCtlRef.current?.abort();
     };
   }, []);
 
@@ -830,6 +837,113 @@ export default function ScheduleBuilderTab({
     setIsGenerating(false);
   };
 
+  const handleHardThinking = async () => {
+    if (isHistorical || isGenerating || !scheduleGenEnabled) return;
+    const totalIterations = parseDeepIterations(hardThinkIterationsInput || '25');
+    setHardThinkIterationsInput(String(totalIterations));
+
+    const effectiveRoster = buildEffectiveRosterWithLeaves();
+    const norm = countLegalWorkingDaysInMonth(targetMonth, targetYear);
+    const excl = Array.from(excludedEmployees);
+    const y = targetYear;
+    const m = targetMonth;
+    const weightMode = hardThinkWeightMode;
+
+    hardThinkAbortRef.current = false;
+    const ctl = new AbortController();
+    hardThinkAbortCtlRef.current = ctl;
+    setIsGenerating(true);
+    setIsHardThinking(true);
+
+    const baseSeed = Math.floor(Math.random() * 900000) + 1000;
+    const session = createHardThinkingSession(effectiveRoster, y, m, {
+      seed: baseSeed,
+      targetWorkingDays: norm,
+      excludedEmployees: excl,
+      preferredEmployeeSchedule: preferredSpec
+    });
+
+    if (scheduleData && !isHistorical && scheduleData.year === y && scheduleData.month === m) {
+      session.seedBest(scheduleData);
+    }
+
+    // Step 1: exact MILP (HiGHS in a Web Worker). Skips itself if leaves are pre-planned or WASM fails.
+    let exactProven = false;
+    let exactNote = '';
+    setHardThinkNote(`Exact solver (HiGHS · ${weightMode}-first) running...`);
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    try {
+      const ex = await session.runExactMilp(ctl.signal, { weightMode, timeLimitSec: 25 });
+      if (ex.improved && ex.best) {
+        setScheduleData(ex.best.result);
+        setCurrentSeed(ex.best.result.seed);
+      }
+      exactProven = ex.status === 'optimal';
+      exactNote =
+        ex.status === 'optimal'
+          ? `exact: proven optimal (${(ex.elapsedMs / 1000).toFixed(1)}s)`
+          : ex.status === 'feasible'
+            ? 'exact: best found (not proven)'
+            : ex.status === 'infeasible'
+              ? 'exact: infeasible'
+              : ex.status === 'aborted'
+                ? 'exact: stopped'
+                : `exact: ${ex.status}${ex.reason ? ` (${ex.reason})` : ''}`;
+    } catch {
+      exactNote = 'exact: unavailable';
+    }
+
+    // Step 2: heuristic fallback loop, only if the exact step did not prove optimality.
+    let completedIterations = 0;
+    if (!exactProven && !hardThinkAbortRef.current) {
+      setHardThinkNote(`Hard Thinking (0 / ${totalIterations}) · ${exactNote}`);
+      for (let idx = 0; idx < totalIterations; idx++) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 16));
+        if (hardThinkAbortRef.current) break;
+
+        const step = session.runIteration(idx);
+        completedIterations = idx + 1;
+
+        if (step.improved && step.best) {
+          setScheduleData(step.best.result);
+          setCurrentSeed(step.best.result.seed);
+        }
+        if (step.best) {
+          const b = step.best;
+          const statusTag = b.compliant
+            ? `Tier ${b.tier}`
+            : `${b.hardViolationCount} violation${b.hardViolationCount === 1 ? '' : 's'}`;
+          setHardThinkNote(
+            `Hard Thinking (${completedIterations} / ${totalIterations}) · Best: ${statusTag} · ${b.relaxCount} relaxation${b.relaxCount === 1 ? '' : 's'} · ${b.rest4Count}×4d rest · ${exactNote}`
+          );
+        }
+        if (step.isProvenOptimal) break;
+      }
+    }
+
+    const wasAborted = hardThinkAbortRef.current;
+    hardThinkAbortRef.current = false;
+    hardThinkAbortCtlRef.current = null;
+    setSelectedCells(new Set());
+    setBulkFeedback(null);
+
+    const finalBest = session.getBest();
+    if (finalBest) {
+      const statusLabel = wasAborted ? 'stopped' : 'complete';
+      const compLabel = finalBest.compliant
+        ? `Tier ${finalBest.tier}`
+        : `${finalBest.hardViolationCount} hard violation${finalBest.hardViolationCount === 1 ? '' : 's'}`;
+      setHardThinkNote(
+        `Hard Thinking (${statusLabel}): ${compLabel} · ${finalBest.relaxCount} relaxation${finalBest.relaxCount === 1 ? '' : 's'} · ${finalBest.short3Count}×3d block · ${finalBest.rest4Count}×4d rest · ${exactNote}.`
+      );
+    } else {
+      setHardThinkNote(`Hard Thinking could not find a schedule · ${exactNote}`);
+    }
+
+    setIsHardThinking(false);
+    setIsGenerating(false);
+  };
+
   useEffect(() => {
     if (skipInitialGenerationRef.current) {
       skipInitialGenerationRef.current = false;
@@ -849,7 +963,6 @@ export default function ScheduleBuilderTab({
     if (isGenerating) return;
     setHasUserNavigated(true);
     setExcludedEmployees(new Set());
-    setStricterStatusNote(null);
     const prev = new Date(targetYear, targetMonth - 1, 1);
     setTargetMonth(prev.getMonth());
     setTargetYear(prev.getFullYear());
@@ -859,7 +972,6 @@ export default function ScheduleBuilderTab({
     if (isGenerating) return;
     setHasUserNavigated(true);
     setExcludedEmployees(new Set());
-    setStricterStatusNote(null);
     const next = new Date(targetYear, targetMonth + 1, 1);
     setTargetMonth(next.getMonth());
     setTargetYear(next.getFullYear());
@@ -891,53 +1003,6 @@ export default function ScheduleBuilderTab({
     const nextSeed = Math.floor(Math.random() * 999999);
     setCurrentSeed(nextSeed);
     runGeneration(nextSeed, targetYear, targetMonth, excludedEmployees);
-  };
-
-  const handleTryStricterVariant = () => {
-    if (isHistorical || isGenerating || !scheduleData) return;
-    const activeTier = complianceState.tier;
-    if (activeTier <= 0) return;
-
-    const maxAllowedTier = (activeTier - 1) as ComplianceTier;
-    const nextSeed = Math.floor(Math.random() * 999999);
-    setIsGenerating(true);
-    setIsTryingStricter(true);
-    setStricterStatusNote(null);
-
-    setTimeout(() => {
-      const options: ScheduleBuilderOptions = {
-        seed: nextSeed,
-        targetWorkingDays: countLegalWorkingDaysInMonth(targetMonth, targetYear),
-        excludedEmployees: Array.from(excludedEmployees),
-        minTier: 0,
-        maxTier: maxAllowedTier,
-        preferredEmployeeSchedule: preferredSpec
-      };
-      const res = generateBalancedSchedule(roster, targetYear, targetMonth, options);
-
-      if (shouldAcceptStricterVariant(scheduleData, res)) {
-        const appliedTier =
-          res.tier ?? getMaxTierFromRelaxations(res.relaxations ?? []);
-        setCurrentSeed(nextSeed);
-        setScheduleData(res);
-        setSelectedCells(new Set());
-        setBulkFeedback(null);
-        setShowAllWarnings(false);
-        setStricterStatusNote({
-          kind: 'success',
-          message: `Applied stricter Tier ${appliedTier} schedule (seed #${nextSeed}).`
-        });
-      } else {
-        const tierLabel = maxAllowedTier === 0 ? 'Tier 0' : `Tier 0–${maxAllowedTier}`;
-        setStricterStatusNote({
-          kind: 'info',
-          message: `No stricter compliant schedule (${tierLabel}) found within budget (seed #${nextSeed}). Keeping current Tier ${activeTier} schedule.`
-        });
-      }
-
-      setIsTryingStricter(false);
-      setIsGenerating(false);
-    }, 20);
   };
 
   // Finds the full contiguous shift block containing targetIsoDate for emp.
@@ -1143,7 +1208,6 @@ export default function ScheduleBuilderTab({
     });
 
     setScheduleData(revalidateEditedSchedule(scheduleData, updatedRows));
-    setStricterStatusNote(null);
     setBulkFeedback(`Changed ${selectedCells.size} shift(s) to ${shiftCode}`);
     setTimeout(() => setBulkFeedback(null), 3000);
   };
@@ -1206,7 +1270,6 @@ export default function ScheduleBuilderTab({
     };
 
     setScheduleData(revalidateEditedSchedule(scheduleData, updatedRows));
-    setStricterStatusNote(null);
     setEditingCell(null);
   };
 
@@ -1521,7 +1584,7 @@ export default function ScheduleBuilderTab({
               >
                 {isHistorical ? (
                   <Lock className="size-4" />
-                ) : isGenerating && !isTryingStricter ? (
+                ) : isGenerating && !isHardThinking && !isDeepAligning ? (
                   <Loader2 className="size-4 animate-spin" />
                 ) : (
                   <RotateCcw className="size-4" />
@@ -1529,31 +1592,73 @@ export default function ScheduleBuilderTab({
                 <span>
                   {isHistorical
                     ? 'Locked: Set in Stone'
-                    : isGenerating && !isTryingStricter
+                    : isGenerating && !isHardThinking && !isDeepAligning
                       ? 'Generating...'
                       : 'Regenerate Variant'}
                 </span>
               </button>
 
-              {!isHistorical && scheduleData && complianceState.tier > 0 && (
-                <button
-                  type="button"
-                  disabled={isGenerating}
-                  onClick={handleTryStricterVariant}
-                  className={`flex items-center gap-1.5 rounded-xl font-semibold px-3.5 py-2 text-[13px] shadow transition-all ${
-                    isGenerating
-                      ? 'bg-zinc-200 dark:bg-zinc-800 text-zinc-400 dark:text-zinc-500 cursor-not-allowed opacity-60'
-                      : 'bg-amber-500 hover:bg-amber-600 text-white active:scale-98 cursor-pointer'
-                  }`}
-                  title={`Attempt to generate a stricter schedule (Tier 0${complianceState.tier - 1 > 0 ? `–${complianceState.tier - 1}` : ''})`}
-                >
-                  {isTryingStricter ? (
-                    <Loader2 className="size-4 animate-spin" />
+              {!isHistorical && scheduleGenEnabled && (
+                <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-emerald-500/25 bg-emerald-500/5 px-2 py-1">
+                  <label className="flex items-center gap-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300">
+                    <span>Iters</span>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      disabled={isHistorical || isGenerating}
+                      value={hardThinkIterationsInput}
+                      onChange={(e) => {
+                        const digitsOnly = e.target.value.replace(/[^0-9]/g, '');
+                        setHardThinkIterationsInput(digitsOnly);
+                      }}
+                      onBlur={() => {
+                        setHardThinkIterationsInput(String(parseDeepIterations(hardThinkIterationsInput || '25')));
+                      }}
+                      className="w-11 rounded-lg border border-zinc-950/15 dark:border-white/15 bg-white/80 dark:bg-zinc-900/80 px-1.5 py-0.5 text-center font-mono text-[11px] font-semibold text-zinc-800 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 disabled:opacity-50"
+                      title="Number of Hard Thinking iterations (1–200)"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    disabled={isHistorical || isGenerating}
+                    onClick={() =>
+                      setHardThinkWeightMode((prev) => (prev === 'count' ? 'tier' : 'count'))
+                    }
+                    className="rounded-lg border border-emerald-500/30 bg-white/80 dark:bg-zinc-900/80 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 cursor-pointer disabled:opacity-50"
+                    title={
+                      hardThinkWeightMode === 'count'
+                        ? 'Count-first: minimizes total relaxations equally (SHORT_BLOCK_3 = NIGHT_OVERSTAFF). Click to switch to Tier-first.'
+                        : 'Tier-first: strictly prefers Tier 1 (SHORT_BLOCK_3) over Tier 2 (N=3). Click to switch to Count-first.'
+                    }
+                  >
+                    {hardThinkWeightMode === 'count' ? 'Count-first' : 'Tier-first'}
+                  </button>
+                  {!isHardThinking ? (
+                    <button
+                      type="button"
+                      disabled={isHistorical || isGenerating}
+                      onClick={handleHardThinking}
+                      className="flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white font-semibold px-3 py-1.5 text-[12px] shadow-sm transition-all cursor-pointer disabled:opacity-50"
+                      title="Run exact HiGHS MILP solver (with heuristic fallback) for the lowest possible relaxations"
+                    >
+                      <Sparkles className="size-3.5" />
+                      <span>Hard Thinking</span>
+                    </button>
                   ) : (
-                    <Sparkles className="size-4" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        hardThinkAbortRef.current = true;
+                        hardThinkAbortCtlRef.current?.abort();
+                      }}
+                      className="flex items-center gap-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold px-3 py-1.5 text-[12px] shadow-sm transition-all cursor-pointer"
+                      title="Stop searching early and keep the best schedule found so far"
+                    >
+                      <Loader2 className="size-3.5 animate-spin" />
+                      <span>Stop &amp; Keep Best</span>
+                    </button>
                   )}
-                  <span>{isTryingStricter ? 'Trying Stricter...' : 'Try stricter variant'}</span>
-                </button>
+                </div>
               )}
 
               {isAlexandruStoian && !isHistorical && (
@@ -1607,6 +1712,12 @@ export default function ScheduleBuilderTab({
               )}
             </div>
 
+            {hardThinkNote && (
+              <p className="text-[11px] text-emerald-700 dark:text-emerald-300 font-medium">
+                {hardThinkNote}
+              </p>
+            )}
+
             {/* Readjust Shifts Button (pops up beneath regenerate button when colleagues have ABS) */}
             {hasAbsShifts && !isHistorical && (
               <button
@@ -1636,7 +1747,7 @@ export default function ScheduleBuilderTab({
           <span className="hidden xl:inline text-[12px] text-zinc-400 dark:text-zinc-500 pl-2">
             {isHistorical
               ? 'Archived Monthly Roster Record'
-              : 'Blocks of 3–5 days (2 in Tier 2) • Rest 2–3 days (1 in Tier 1+)'}
+              : 'Blocks 4–5d (max 1× 3d in Tier 1+) • Rest 2–4d (max 2× 4d/mo)'}
           </span>
         </div>
 
@@ -1687,30 +1798,6 @@ export default function ScheduleBuilderTab({
           </button>
         </div>
       </div>
-
-      {/* Stricter Variant Inline Status Note */}
-      {stricterStatusNote && (
-        <div
-          className={`rounded-2xl border px-3.5 py-2.5 text-[12px] flex items-center justify-between gap-2 ${
-            stricterStatusNote.kind === 'success'
-              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-              : 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-200'
-          }`}
-        >
-          <div className="flex items-center gap-2">
-            <Info className="size-4 shrink-0" />
-            <span className="font-medium">{stricterStatusNote.message}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setStricterStatusNote(null)}
-            className="opacity-70 hover:opacity-100 cursor-pointer"
-            title="Dismiss"
-          >
-            <X className="size-3.5" />
-          </button>
-        </div>
-      )}
 
       {/* Girlfriend Schedule Alignment Preview Strip (Alexandru Stoian only) */}
       {isAlexandruStoian && (gfSchedule || gfError || scheduleData?.alignmentNote) && (
@@ -2630,7 +2717,7 @@ export default function ScheduleBuilderTab({
                             )}
                             {readjustProposal.validation.excessiveRestViolationCount > 0 && (
                               <span className="bg-amber-500/15 text-amber-700 dark:text-amber-300 px-2 py-0.5 rounded-full font-mono font-medium">
-                                {readjustProposal.validation.excessiveRestViolationCount} rest &gt; 3d
+                                {readjustProposal.validation.excessiveRestViolationCount} excessive rest
                               </span>
                             )}
                             {readjustProposal.validation.streakViolationCount > 0 && (

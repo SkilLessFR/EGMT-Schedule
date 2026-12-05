@@ -3,6 +3,12 @@ import react from '@vitejs/plugin-react';
 
 export default defineConfig({
   plugins: [react()],
+  optimizeDeps: {
+    include: ['highs']
+  },
+  worker: {
+    format: 'es'
+  },
   build: {
     rollupOptions: {
       output: {

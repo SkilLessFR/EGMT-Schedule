@@ -40,6 +40,8 @@ import {
   createCsrDpBuffers,
   solveCsrDagPath,
   calcCsrPathEdgePen,
+  calcCsrPathRest4Count,
+  countRowsShort3Blocks,
   fastTierCovPenalty,
   checkMonthEndHandoffSafe,
   type EmpDag
@@ -49,6 +51,7 @@ export interface DeepAlignmentBest {
   result: GeneratedScheduleResult;
   matches: number;
   relaxCount: number;
+  short3Count: number;
   tier: ComplianceTier;
   handoffSafe: boolean;
 }
@@ -208,7 +211,8 @@ export function createDeepAlignmentSession(
     if (a.matches !== b.matches) return a.matches > b.matches;
     if (a.relaxCount !== b.relaxCount) return a.relaxCount < b.relaxCount;
     if (a.tier !== b.tier) return a.tier < b.tier;
-    return a.handoffSafe && !b.handoffSafe;
+    if (a.handoffSafe !== b.handoffSafe) return a.handoffSafe;
+    return a.short3Count < b.short3Count;
   };
 
   const canUseFastEngine =
@@ -224,6 +228,7 @@ export function createDeepAlignmentSession(
     path: number[];
     matches: number;
     edgePen: number;
+    rest4: number;
   }
 
   const dagsByTier: Record<ComplianceTier, EmpDag[]> = { 0: [], 1: [], 2: [], 3: [] };
@@ -258,7 +263,7 @@ export function createDeepAlignmentSession(
           (want && ACT_SHIFT[a] === want ? -1000 : 0) + (prefNoise ? prefNoise[base + a] : 0);
       }
     }
-    return solveCsrDagPath(dag, csrBufs, daysCount, 1);
+    return solveCsrDagPath(dag, csrBufs, daysCount, 0.05, 0.05);
   };
 
   const checkCapacityForTier = (dags: EmpDag[], masks: Uint8Array[], tier: ComplianceTier): boolean => {
@@ -320,19 +325,26 @@ export function createDeepAlignmentSession(
       const activeTailWork = getActiveTailBlock(sanitizedHist);
       const idxBefore = rawHist.length - 1 - activeTailWork.length;
       const adjLeaveBefore = idxBefore >= 0 && DAG_LEAVE_CODES.has(rawHist[idxBefore]);
-      return { sanitizedHist, adjLeaveBefore };
+      let restTailStart = rawHist.length;
+      while (restTailStart > 0 && !['A', 'M', 'N', 'MID'].includes(sanitizedHist[restTailStart - 1])) {
+        restTailStart--;
+      }
+      const histRestHasLeave = rawHist.slice(restTailStart).some((s) => DAG_LEAVE_CODES.has(s));
+      return { sanitizedHist, adjLeaveBefore, histRestHasLeave };
     });
 
     for (const tier of ALL_TIERS) {
       const cfg = getTierConfig(tier);
-      const dags = empHistData.map(({ sanitizedHist, adjLeaveBefore }) =>
+      const dags = empHistData.map(({ sanitizedHist, adjLeaveBefore, histRestHasLeave }) =>
         buildStage3EmpDag(
           sanitizedHist,
           daysCount,
           targetWorkingDays,
           cfg.minRest,
-          cfg.allowShortBlock2,
-          cfg.allowShortBlock2 && adjLeaveBefore
+          cfg.maxShortBlock3PerEmp,
+          adjLeaveBefore,
+          cfg.maxRest4PerEmp,
+          histRestHasLeave
         )
       );
       dagsByTier[tier] = dags;
@@ -352,7 +364,8 @@ export function createDeepAlignmentSession(
           poolMap.set(key, {
             path: p,
             matches: countPathMatches(p),
-            edgePen: calcCsrPathEdgePen(stoianDag, p, daysCount)
+            edgePen: calcCsrPathEdgePen(stoianDag, p, daysCount),
+            rest4: calcCsrPathRest4Count(stoianDag, p, daysCount)
           });
         }
       };
@@ -366,23 +379,23 @@ export function createDeepAlignmentSession(
 
       const sortedPool = Array.from(poolMap.values()).sort((a, b) => {
         if (b.matches !== a.matches) return b.matches - a.matches;
-        return a.edgePen - b.edgePen;
+        if (a.edgePen !== b.edgePen) return a.edgePen - b.edgePen;
+        return a.rest4 - b.rest4;
       });
       topStoianPathsByTier[tier] = sortedPool.slice(0, 16);
       tierDagMaxMatches[tier] = sortedPool[0]?.matches ?? 0;
     }
 
-    ceiling = Math.max(
-      tierDagMaxMatches[0],
-      tierDagMaxMatches[1],
-      tierDagMaxMatches[2],
-      tierDagMaxMatches[3]
-    );
+    const capCeilings = ALL_TIERS.filter((t) => hasCapacityByTier[t]).map((t) => tierDagMaxMatches[t]);
+    ceiling =
+      capCeilings.length > 0
+        ? Math.max(...capCeilings)
+        : Math.max(tierDagMaxMatches[0], tierDagMaxMatches[1], tierDagMaxMatches[2], tierDagMaxMatches[3]);
   }
 
   let best: DeepAlignmentBest | null = null;
   const bestPathsByTier: Partial<
-    Record<ComplianceTier, { paths: number[][]; matches: number; relaxCount: number; handoffSafe: boolean }>
+    Record<ComplianceTier, { paths: number[][]; matches: number; relaxCount: number; short3Count: number; handoffSafe: boolean }>
   > = {};
   let tier2Trials = 0;
 
@@ -441,12 +454,12 @@ export function createDeepAlignmentSession(
       const n0 = otherN[d];
       const dw = dwArr ? dwArr[d] : 1;
       const base = d * 4;
-      const rGapA = preferMinRelax && tier === 3 && (m0 === 0 || a0 + 1 < 2) ? 500 : 0;
-      const rGapM = preferMinRelax && tier === 3 && a0 < 2 ? 500 : 0;
+      const rGapA = preferMinRelax && tier === 3 && (m0 === 0 || a0 + 1 < 2) ? 900 : 0;
+      const rGapM = preferMinRelax && tier === 3 && a0 < 2 ? 900 : 0;
       const rGapN =
-        (preferMinRelax && tier >= 2 && n0 + 1 >= 3 ? 350 : 0) +
-        (preferMinRelax && tier === 3 && (m0 === 0 || a0 < 2) ? 500 : 0);
-      const rGapOff = preferMinRelax && tier === 3 && (m0 === 0 || a0 < 2) ? 500 : 0;
+        (preferMinRelax && tier >= 2 && n0 + 1 >= 3 ? 650 : 0) +
+        (preferMinRelax && tier === 3 && (m0 === 0 || a0 < 2) ? 900 : 0);
+      const rGapOff = preferMinRelax && tier === 3 && (m0 === 0 || a0 < 2) ? 900 : 0;
       dayCost[base + 0] =
         fastTierCovPenalty(m0, a0 + 1, n0, dw, allowN3, allowGap) +
         (noiseArr ? noiseArr[base + 0] : 0) +
@@ -468,7 +481,8 @@ export function createDeepAlignmentSession(
         (usePref ? prefDayBonus[base + 3] : 0) +
         rGapOff;
     }
-    return solveCsrDagPath(dag, csrBufs, daysCount, preferMinRelax ? 30 : 1);
+    const edgeScale = preferMinRelax ? 6 : 4;
+    return solveCsrDagPath(dag, csrBufs, daysCount, edgeScale, 1);
   };
 
   const buildRowsFromPaths = (paths: number[][]): Record<string, Record<string, string>> => {
@@ -549,6 +563,14 @@ export function createDeepAlignmentSession(
 
     const matches = countMatchedDays(candidateRows);
     const relaxCount = finalRelax.length;
+    const short3Count = countRowsShort3Blocks(
+      candidateRows,
+      rotatingEmployees,
+      dateColumns,
+      roster,
+      targetYear,
+      targetMonth
+    );
     const handoffSafe = checkMonthEndHandoffSafe(
       candidateRows,
       rotatingEmployees,
@@ -567,12 +589,17 @@ export function createDeepAlignmentSession(
       !prevTierEntry ||
       matches > prevTierEntry.matches ||
       (matches === prevTierEntry.matches && relaxCount < prevTierEntry.relaxCount) ||
-      (matches === prevTierEntry.matches && relaxCount === prevTierEntry.relaxCount && handoffSafe && !prevTierEntry.handoffSafe)
+      (matches === prevTierEntry.matches && relaxCount === prevTierEntry.relaxCount && handoffSafe && !prevTierEntry.handoffSafe) ||
+      (matches === prevTierEntry.matches &&
+        relaxCount === prevTierEntry.relaxCount &&
+        handoffSafe === prevTierEntry.handoffSafe &&
+        short3Count < prevTierEntry.short3Count)
     ) {
       bestPathsByTier[storeTier] = {
         paths: paths.map((p) => [...p]),
         matches,
         relaxCount,
+        short3Count,
         handoffSafe
       };
     }
@@ -598,7 +625,7 @@ export function createDeepAlignmentSession(
           : undefined
     };
 
-    return { result, matches, relaxCount, tier: finalTier, handoffSafe };
+    return { result, matches, relaxCount, short3Count, tier: finalTier, handoffSafe };
   };
 
   const calcTeamRelaxObj = (
@@ -608,20 +635,23 @@ export function createDeepAlignmentSession(
     curA: Int32Array,
     curN: Int32Array,
     tier: ComplianceTier
-  ): { hard: number; obj: number } => {
+  ): { hard: number; relaxObj: number; rest4: number; covTotal: number; obj: number } => {
     const cov = evalCovWeighted(curM, curA, curN, null, tier);
-    let penObj = 0;
+    let relaxPen = 0;
+    let rest4 = 0;
     for (let i = 0; i < R; i++) {
-      penObj += calcCsrPathEdgePen(dags[i], paths[i], daysCount) * 30;
+      relaxPen += calcCsrPathEdgePen(dags[i], paths[i], daysCount) * 6;
+      rest4 += calcCsrPathRest4Count(dags[i], paths[i], daysCount);
     }
     let extraSoft = 0;
     for (let d = 0; d < daysCount; d++) {
-      if (curN[d] >= 3) extraSoft += 350;
+      if (curN[d] >= 3) extraSoft += 650;
       if (tier === 3 && (curM[d] === 0 || curA[d] + fixedAfternoonCoverage[d] < 2)) {
-        extraSoft += 500;
+        extraSoft += 900;
       }
     }
-    return { hard: cov.hard, obj: cov.total + penObj + extraSoft };
+    const relaxObj = relaxPen + extraSoft;
+    return { hard: cov.hard, relaxObj, rest4, covTotal: cov.total, obj: cov.total + relaxObj + rest4 * 12 };
   };
 
   const runLnsRelaxationPolish = (
@@ -631,7 +661,6 @@ export function createDeepAlignmentSession(
     curA: Int32Array,
     curN: Int32Array
   ): void => {
-    if (tier === 0) return;
     const dags = dagsByTier[tier];
     if (evalCovWeighted(curM, curA, curN, null, tier).hard > 0) return;
 
@@ -660,11 +689,11 @@ export function createDeepAlignmentSession(
     };
 
     runColleagueSweeps(3);
-
     const othersPool = empPool.filter((e) => e !== prefEmpIdx);
     if (othersPool.length < 2) return;
 
-    for (let move = 0; move < 60; move++) {
+    const maxMoves = tier > 0 ? 60 : 25;
+    for (let move = 0; move < maxMoves; move++) {
       const relaxedEmps: number[] = [];
       for (let oi = 0; oi < othersPool.length; oi++) {
         const i = othersPool[oi];
@@ -681,9 +710,13 @@ export function createDeepAlignmentSession(
         }
         if (hasSoftDay) relaxedEmps.push(i);
       }
-      if (relaxedEmps.length === 0) break;
+      const targetEmps =
+        relaxedEmps.length > 0
+          ? relaxedEmps
+          : othersPool.filter((i) => calcCsrPathRest4Count(dags[i], paths[i], daysCount) > 0);
+      if (targetEmps.length === 0) break;
 
-      const anchorEmp = relaxedEmps[Math.floor(nextRand() * relaxedEmps.length)];
+      const anchorEmp = targetEmps[Math.floor(nextRand() * targetEmps.length)];
       const k = Math.min(othersPool.length, move % 3 === 0 ? 3 : 2);
       const group: number[] = [anchorEmp];
       shufflePool(othersPool);
@@ -699,22 +732,22 @@ export function createDeepAlignmentSession(
       }
       for (let gi = 0; gi < group.length; gi++) {
         const g = group[gi];
-        for (let nk = 0; nk < noise.length; nk++) noise[nk] = nextRand() * 25;
+        const amp = gi === 0 && move % 2 === 1 ? 50 : 20;
+        for (let nk = 0; nk < noise.length; nk++) noise[nk] = nextRand() * amp;
         const np = solveEmpBestPath(dags[g], curM, curA, curN, null, noise, tier, g, true);
         paths[g] = np;
         addPath(np, 1, curM, curA, curN);
       }
-      let after = calcTeamRelaxObj(dags, paths, curM, curA, curN, tier);
+      const after = calcTeamRelaxObj(dags, paths, curM, curA, curN, tier);
       if (after.hard === 0 && after.obj < before.obj) {
         runColleagueSweeps(1);
-        continue;
+      } else {
+        for (let gi = 0; gi < group.length; gi++) {
+          addPath(paths[group[gi]], -1, curM, curA, curN);
+          paths[group[gi]] = saved[gi];
+          addPath(saved[gi], 1, curM, curA, curN);
+        }
       }
-      for (let gi = 0; gi < group.length; gi++) {
-        addPath(paths[group[gi]], -1, curM, curA, curN);
-        paths[group[gi]] = saved[gi];
-        addPath(saved[gi], 1, curM, curA, curN);
-      }
-      after = before;
     }
   };
 
@@ -857,6 +890,7 @@ export function createDeepAlignmentSession(
     }
 
     const skipIdx = pinnedStoianPath ? prefEmpIdx : -1;
+    const sweepEdgeScale = preferMinRelax ? 6 : 4;
     const runSweeps = (maxSweeps: number, useWeights: boolean, skipE: number) => {
       const wArr = useWeights ? dayWeights : null;
       for (let sw = 0; sw < maxSweeps; sw++) {
@@ -870,9 +904,15 @@ export function createDeepAlignmentSession(
           const newP = solveEmpBestPath(dags[eIdx], curM, curA, curN, wArr, null, tier, eIdx, preferMinRelax);
           addPath(newP, 1, curM, curA, curN);
           const afterEval = evalCovWeighted(curM, curA, curN, wArr, tier);
+          const beforeExtraPen =
+            calcCsrPathEdgePen(dags[eIdx], oldP, daysCount) * sweepEdgeScale +
+            calcCsrPathRest4Count(dags[eIdx], oldP, daysCount) * 12;
+          const afterExtraPen =
+            calcCsrPathEdgePen(dags[eIdx], newP, daysCount) * sweepEdgeScale +
+            calcCsrPathRest4Count(dags[eIdx], newP, daysCount) * 12;
           if (eIdx === prefEmpIdx) {
-            const beforeObj = beforeEval.weightedTotal + evalPathPrefBonus(oldP);
-            const afterObj = afterEval.weightedTotal + evalPathPrefBonus(newP);
+            const beforeObj = beforeEval.weightedTotal + evalPathPrefBonus(oldP) + beforeExtraPen;
+            const afterObj = afterEval.weightedTotal + evalPathPrefBonus(newP) + afterExtraPen;
             if (afterEval.hard < beforeEval.hard || (afterEval.hard === beforeEval.hard && afterObj < beforeObj)) {
               paths[eIdx] = newP;
               changed = true;
@@ -882,14 +922,18 @@ export function createDeepAlignmentSession(
             } else {
               paths[eIdx] = newP;
             }
-          } else if (afterEval.weightedTotal < beforeEval.weightedTotal) {
-            paths[eIdx] = newP;
-            changed = true;
-          } else if (afterEval.weightedTotal > beforeEval.weightedTotal) {
-            addPath(newP, -1, curM, curA, curN);
-            addPath(oldP, 1, curM, curA, curN);
           } else {
-            paths[eIdx] = newP;
+            const beforeObj = beforeEval.weightedTotal + beforeExtraPen;
+            const afterObj = afterEval.weightedTotal + afterExtraPen;
+            if (afterEval.hard < beforeEval.hard || (afterEval.hard === beforeEval.hard && afterObj < beforeObj)) {
+              paths[eIdx] = newP;
+              changed = true;
+            } else if (afterEval.hard > beforeEval.hard || (afterEval.hard === beforeEval.hard && afterObj > beforeObj)) {
+              addPath(newP, -1, curM, curA, curN);
+              addPath(oldP, 1, curM, curA, curN);
+            } else {
+              paths[eIdx] = newP;
+            }
           }
         }
         if (!changed) break;
@@ -989,9 +1033,13 @@ export function createDeepAlignmentSession(
     curA.fill(0);
     curN.fill(0);
     for (let i = 0; i < R; i++) addPath(bestPaths[i], 1, curM, curA, curN);
-    if (bestHard === 0 && !pinnedStoianPath) {
-      runSweeps(2, false, -1);
-      polishAlignmentPairs(tier, bestPaths, curM, curA, curN);
+    if (bestHard === 0) {
+      if (!pinnedStoianPath) {
+        runSweeps(2, false, -1);
+        polishAlignmentPairs(tier, bestPaths, curM, curA, curN);
+      } else {
+        runSweeps(2, false, prefEmpIdx);
+      }
     }
     const finalHard = evalCovWeighted(curM, curA, curN, null, tier).hard;
     return { paths: bestPaths, curM, curA, curN, hard: finalHard };
@@ -1009,6 +1057,14 @@ export function createDeepAlignmentSession(
         },
         matches: countMatchedDays(existing.rows),
         relaxCount: existing.relaxations?.length ?? 0,
+        short3Count: countRowsShort3Blocks(
+          existing.rows,
+          rotatingEmployees,
+          dateColumns,
+          roster,
+          targetYear,
+          targetMonth
+        ),
         tier: existing.tier ?? 0,
         handoffSafe: checkMonthEndHandoffSafe(
           existing.rows,
@@ -1046,6 +1102,14 @@ export function createDeepAlignmentSession(
             result: res,
             matches: countMatchedDays(res.rows),
             relaxCount: res.relaxations?.length ?? 0,
+            short3Count: countRowsShort3Blocks(
+              res.rows,
+              rotatingEmployees,
+              dateColumns,
+              roster,
+              targetYear,
+              targetMonth
+            ),
             tier: res.tier ?? 0,
             handoffSafe: checkMonthEndHandoffSafe(
               res.rows,
@@ -1066,7 +1130,12 @@ export function createDeepAlignmentSession(
           targetTier: best?.tier ?? 0,
           improved,
           isProvenOptimal: Boolean(
-            best && res.maxAlignedDays !== undefined && best.matches >= res.maxAlignedDays && best.tier === 0 && best.relaxCount === 0
+            best &&
+              res.maxAlignedDays !== undefined &&
+              best.matches >= res.maxAlignedDays &&
+              best.tier === 0 &&
+              best.relaxCount === 0 &&
+              best.short3Count === 0
           ),
           best,
           ceiling: res.maxAlignedDays ?? ceiling,
@@ -1074,7 +1143,7 @@ export function createDeepAlignmentSession(
         };
       }
 
-      if (best && ceiling !== null && best.matches >= ceiling && best.tier === 0 && best.relaxCount === 0) {
+      if (best && ceiling !== null && best.matches >= ceiling && best.tier === 0 && best.relaxCount === 0 && best.short3Count === 0) {
         return {
           iteration: iterIndex,
           targetTier: 0,
@@ -1091,9 +1160,7 @@ export function createDeepAlignmentSession(
 
       const considerPaths = (paths: number[][], curM: Int32Array, curA: Int32Array, curN: Int32Array, tier: ComplianceTier) => {
         if (evalCovWeighted(curM, curA, curN, null, tier).hard > 0) return;
-        if (tier > 0) {
-          runLnsRelaxationPolish(tier, paths, curM, curA, curN);
-        }
+        runLnsRelaxationPolish(tier, paths, curM, curA, curN);
         const evaluated = evaluateAndPromote(paths, tier, iterSeed, iterStartMs);
         if (evaluated && isBetterCandidate(evaluated, best)) {
           best = evaluated;
@@ -1148,7 +1215,7 @@ export function createDeepAlignmentSession(
         } else {
           targetTier = best.tier;
           const stored = bestPathsByTier[targetTier];
-          if (stored && targetTier > 0) {
+          if (stored) {
             const cloned = stored.paths.map((p) => [...p]);
             const curM = new Int32Array(daysCount);
             const curA = new Int32Array(daysCount);
@@ -1167,7 +1234,7 @@ export function createDeepAlignmentSession(
       }
 
       const isProvenOptimal = Boolean(
-        best && ceiling !== null && best.matches >= ceiling && best.tier === 0 && best.relaxCount === 0
+        best && ceiling !== null && best.matches >= ceiling && best.tier === 0 && best.relaxCount === 0 && best.short3Count === 0
       );
 
       return {

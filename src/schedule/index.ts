@@ -17,6 +17,24 @@ export {
   type DeepAlignmentStepResult,
   type DeepAlignmentBest
 } from './deepAlign';
+export {
+  createHardThinkingSession,
+  type HardThinkingSession,
+  type HardThinkingStepResult,
+  type HardThinkingBest
+} from './hardThinking';
+export {
+  runExactMilpStep,
+  type ExactMilpOptions,
+  type ExactMilpResult,
+  type ExactMilpStatus
+} from './exactMilp';
+export {
+  buildRosterLp,
+  deriveMilpWeights,
+  type MilpWeightMode,
+  type MilpWeights
+} from './milpBuilder';
 export { validateScheduleCompliance } from './validator';
 export { calculateAbsReadjustments } from './readjustment';
 export { exportRosterToExcelFile } from './excelExport';

@@ -32,6 +32,7 @@ import {
   tierCovPenalty,
   canSatisfyDailyCapacityForTier
 } from '../relaxation';
+import { countRowsShort3Blocks } from './stage3Dag';
 
 /**
  * Intelligent, minimally-invasive shift readjustment algorithm to makeup for colleagues calling in sick (ABS).
@@ -56,7 +57,29 @@ import {
  * 6. Non-rotating employees (Palade Alexandru-Ionut, Tir George Cristian) cannot be assigned to Night.
  * 7. Multi-variant support: variantSeed rotates candidate selection when multiple valid options exist.
  */
-export function calculateAbsReadjustments(
+/**
+ * A "blank seed" is a month in which NO active rotating employee has a single A/M/N shift
+ * (only OFF and leave codes). That only happens when generateBalancedSchedule hands over a
+ * month that contains pre-planned leave (H8/ABS/CM) but no schedule yet. In that case there is
+ * nothing to "stay close" to, so the solver builds every row fresh. A real schedule (even a
+ * sparse one with excluded employees and several ABS blocks) has at least one rotating A/M/N
+ * shift and therefore keeps the minimal-diff behaviour. Excluded employees are removed before
+ * this check, so an all-OFF excluded row never counts.
+ */
+export function isBlankSeedRows(
+  rows: Record<string, Record<string, string>>,
+  rotatingEmployees: string[],
+  dateColumns: { isoDate: string }[]
+): boolean {
+  return rotatingEmployees.every((emp) =>
+    dateColumns.every(({ isoDate }) => {
+      const sk = shiftKey(rows[emp]?.[isoDate] ?? 'OFF');
+      return sk !== 'A' && sk !== 'M' && sk !== 'N';
+    })
+  );
+}
+
+function calculateAbsReadjustmentsCore(
   rows: Record<string, Record<string, string>>,
   dateColumns: { index: number; date: Date; isoDate: string }[],
   priorRoster: RosterData | null,
@@ -725,10 +748,11 @@ export function calculateAbsReadjustments(
   // ---------------------------------------------------------------------------
   if (currentValidation.totalViolations > 0 && rotatingEmployees.length > 0) {
     const s5StartMs = performance.now();
-    const s5BudgetMs = 3500;
-    const s5DeadlineMs = s5StartMs + s5BudgetMs - 100;
+    const s5BudgetMs = 4500;
+    let s5DeadlineMs = s5StartMs + s5BudgetMs - 100;
     const absTiers: ComplianceTier[] = [0, 1, 2, 3];
     const daysCount = dateColumns.length;
+    const isFreshBlankSeed = isBlankSeedRows(rows, rotatingEmployees, dateColumns);
     const GEN_NEXT = DAG_NEXT_SHIFT_ACT;
     const shToGen = (s: string) => (s === 'A' ? 0 : s === 'M' ? 1 : s === 'N' ? 2 : s === 'ABS' ? 4 : (s === 'H8' || s === 'HUP') ? 5 : 3);
     const fixedMidSet = new Set(FIXED_MID_EMPLOYEES);
@@ -769,6 +793,7 @@ export function calculateAbsReadjustments(
       nextNode: number;
       penA: number;
       penB: number;
+      softPen: number;
     }
     interface GenDag {
       emp: string;
@@ -788,7 +813,7 @@ export function calculateAbsReadjustments(
       const layers: GenEdge[][][] = new Array(daysCount);
       for (let d = 0; d < daysCount; d++) {
         // Lock Tir strictly to origActs[d] to preserve H6 ISO-week M/A parity and leave/off days
-        layers[d] = [[{ act: origActs[d], nextNode: 0, penA: 0, penB: 0 }]];
+        layers[d] = [[{ act: origActs[d], nextNode: 0, penA: 0, penB: 0, softPen: 0 }]];
       }
       return {
         emp,
@@ -809,7 +834,7 @@ export function calculateAbsReadjustments(
       emp: string,
       empIdx: number,
       minNonNightRest: number,
-      allowShortBlock2: boolean,
+      maxShort3: number,
       lockMode: 'globalPre' | 'empPre' | 'none'
     ): GenDag => {
       const origCodes = dateColumns.map(({ isoDate }) => shiftKey(rows[emp]?.[isoDate] ?? 'OFF'));
@@ -850,6 +875,7 @@ export function calculateAbsReadjustments(
       const edgePens = (d: number, act: number, restPen: number): { penA: number; penB: number } => {
         if (act === origActs[d]) return { penA: restPen, penB: restPen * 2 };
         const tie = variantSeed > 0 ? (((empIdx * 31 + d * 17 + act * 7 + variantSeed * 13) % 7) * 0.1) : 0;
+        if (isFreshBlankSeed) return { penA: restPen + tie, penB: restPen * 2 + tie };
         if (d < empFirstAbsIdx && empFirstAbsIdx < Infinity) {
           return { penA: restPen + 120 + tie, penB: restPen * 2 + 1200 + tie };
         }
@@ -862,7 +888,9 @@ export function calculateAbsReadjustments(
         return { penA: restPen + 3 + tie, penB: restPen * 2 + 45 + tie };
       };
 
-      const numStates = (effectiveTarget + 1) * 4 * 13 * 4 * 2;
+      const maxPureOff = 4;
+      const maxRest4 = 2;
+      const numStates = (effectiveTarget + 1) * 4 * 13 * 5 * 3 * 2;
       const enc = encodeGenDagState;
 
       const rawHistory = empHistories[emp] ?? [];
@@ -882,7 +910,7 @@ export function calculateAbsReadjustments(
       }
 
       const allowed0 = dayAllowed[0];
-      const startEdges: Array<{ act: number; nextState: number; penA: number; penB: number }> = [];
+      const startEdges: Array<{ act: number; nextState: number; penA: number; penB: number; softPen: number }> = [];
       if (activeTailWork.length > 0) {
         const curShift = activeTailWork[activeTailWork.length - 1];
         const curIdx = shToGen(curShift);
@@ -893,67 +921,79 @@ export function calculateAbsReadjustments(
           if (totalWorkTail < 5 && 1 <= effectiveTarget && allowed0.includes(curIdx)) {
             const p = edgePens(0, curIdx, 0);
             const nextMl = adjLeaveBefore ? 5 + totalWorkTail : totalWorkTail;
-            startEdges.push({ act: curIdx, nextState: enc(1, curIdx, nextMl, 0, 0), ...p });
+            startEdges.push({ act: curIdx, nextState: enc(1, curIdx, nextMl, 0, 0, 0), ...p, softPen: 0 });
           }
-          if (sameLen >= 3 || adjLeaveBefore) {
-            if (allowed0.includes(3)) {
-              startEdges.push({ act: 3, nextState: enc(0, curIdx, 10, 1, 0), ...edgePens(0, 3, 0) });
+          if (allowed0.includes(3)) {
+            if (sameLen >= 4 || adjLeaveBefore) {
+              startEdges.push({ act: 3, nextState: enc(0, curIdx, 10, 1, 0, 0), ...edgePens(0, 3, 0), softPen: 0 });
+            } else if (sameLen === 3 && maxShort3 >= 1) {
+              startEdges.push({ act: 3, nextState: enc(0, curIdx, 10, 1, 0, 1), ...edgePens(0, 3, 0), softPen: 350 });
             }
           }
           if (allowed0.includes(4)) {
-            startEdges.push({ act: 4, nextState: enc(0, curIdx, 10, 0, 0), ...edgePens(0, 4, 0) });
+            startEdges.push({ act: 4, nextState: enc(0, curIdx, 10, 0, 0, 0), ...edgePens(0, 4, 0), softPen: 0 });
           }
           if (allowed0.includes(5)) {
-            startEdges.push({ act: 5, nextState: enc(0, curIdx, 10, 0, 0), ...edgePens(0, 5, 0) });
+            startEdges.push({ act: 5, nextState: enc(0, curIdx, 10, 0, 0, 0), ...edgePens(0, 5, 0), softPen: 0 });
           }
         }
       } else if (history.length > 0) {
         const restLen = activeTailRest.length;
         const lastIdx = lastHistWork ? shToGen(lastHistWork) : 3;
         const initMl = Math.min(12, 10 + restLen);
-        if (restLen < 3 && allowed0.includes(3)) {
-          startEdges.push({ act: 3, nextState: enc(0, lastIdx, initMl, restLen + 1, 0), ...edgePens(0, 3, 0) });
+        const histTailHasLeave = rawHistory.slice(rawHistory.length - restLen).some((s) => LEAVE_CODES.has(s));
+        if (restLen < maxPureOff && allowed0.includes(3)) {
+          const isR4 = !histTailHasLeave && restLen === 3 ? 1 : 0;
+          if (isR4 <= maxRest4) {
+            const nextOffS = histTailHasLeave ? 0 : restLen + 1;
+            startEdges.push({
+              act: 3,
+              nextState: enc(0, lastIdx, initMl, nextOffS, isR4, 0),
+              ...edgePens(0, 3, 0),
+              softPen: isR4 > 0 ? 12 : 0
+            });
+          }
         }
         if (allowed0.includes(4)) {
-          startEdges.push({ act: 4, nextState: enc(0, lastIdx, initMl, 0, 0), ...edgePens(0, 4, 0) });
+          startEdges.push({ act: 4, nextState: enc(0, lastIdx, initMl, 0, 0, 0), ...edgePens(0, 4, 0), softPen: 0 });
         }
         if (allowed0.includes(5)) {
-          startEdges.push({ act: 5, nextState: enc(0, lastIdx, initMl, 0, 0), ...edgePens(0, 5, 0) });
+          startEdges.push({ act: 5, nextState: enc(0, lastIdx, initMl, 0, 0, 0), ...edgePens(0, 5, 0), softPen: 0 });
         }
         const reqRest = lastIdx === 2 ? 2 : (adjLeaveBefore ? 1 : minNonNightRest);
         if (1 <= effectiveTarget && (lastIdx === 3 || restLen >= reqRest)) {
-          const rPen = lastIdx !== 3 && lastIdx !== 2 && restLen === 1 && !adjLeaveBefore ? 15 : 0;
+          const rPen = lastIdx !== 3 && lastIdx !== 2 && restLen === 1 && !adjLeaveBefore ? 250 : 0;
           const firstMl = adjLeaveBefore ? 5 : 0;
           if (lastIdx === 3) {
             for (const ns of [0, 1, 2]) {
               if (allowed0.includes(ns)) {
-                startEdges.push({ act: ns, nextState: enc(1, ns, firstMl, 0, 0), ...edgePens(0, ns, 0) });
+                startEdges.push({ act: ns, nextState: enc(1, ns, firstMl, 0, 0, 0), ...edgePens(0, ns, 0), softPen: 0 });
               }
             }
           } else {
             const ns = GEN_NEXT[lastIdx];
             if (allowed0.includes(ns)) {
-              startEdges.push({ act: ns, nextState: enc(1, ns, firstMl, 0, 0), ...edgePens(0, ns, rPen) });
+              startEdges.push({ act: ns, nextState: enc(1, ns, firstMl, 0, 0, 0), ...edgePens(0, ns, rPen), softPen: 0 });
             }
             if (adjLeaveBefore && allowed0.includes(lastIdx)) {
-              startEdges.push({ act: lastIdx, nextState: enc(1, lastIdx, firstMl, 0, 0), ...edgePens(0, lastIdx, 0) });
+              startEdges.push({ act: lastIdx, nextState: enc(1, lastIdx, firstMl, 0, 0, 0), ...edgePens(0, lastIdx, 0), softPen: 0 });
             }
           }
         }
       } else {
         if (allowed0.includes(3)) {
-          startEdges.push({ act: 3, nextState: enc(0, 3, 10, 1, 0), ...edgePens(0, 3, 0) });
+          startEdges.push({ act: 3, nextState: enc(0, 3, 10, 1, 0, 0), ...edgePens(0, 3, 0), softPen: 0 });
         }
         if (allowed0.includes(4)) {
-          startEdges.push({ act: 4, nextState: enc(0, 3, 10, 0, 0), ...edgePens(0, 4, 0) });
+          startEdges.push({ act: 4, nextState: enc(0, 3, 10, 0, 0, 0), ...edgePens(0, 4, 0), softPen: 0 });
         }
         if (allowed0.includes(5)) {
-          startEdges.push({ act: 5, nextState: enc(0, 3, 10, 0, 0), ...edgePens(0, 5, 0) });
+          startEdges.push({ act: 5, nextState: enc(0, 3, 10, 0, 0, 0), ...edgePens(0, 5, 0), softPen: 0 });
         }
         if (1 <= effectiveTarget) {
           for (const ns of [0, 1, 2]) {
             if (allowed0.includes(ns)) {
-              startEdges.push({ act: ns, nextState: enc(1, ns, 5, 0, 0), ...edgePens(0, ns, 0) });
+              startEdges.push({ act: ns, nextState: enc(1, ns, 5, 0, 0, 0), ...edgePens(0, ns, 0), softPen: 0 });
             }
           }
         }
@@ -975,64 +1015,74 @@ export function calculateAbsReadjustments(
       const stepTransitions = (d: number, st: number) => {
         const sb = st & 1;
         const t0 = st >> 1;
-        const offS = t0 % 4;
-        const t1 = (t0 - offS) / 4;
-        const ml = t1 % 13;
-        const t2 = (t1 - ml) / 13;
-        const sh = t2 % 4;
-        const w = (t2 - sh) / 4;
+        const r4 = t0 % 3;
+        const t1 = (t0 - r4) / 3;
+        const offS = t1 % 5;
+        const t2 = (t1 - offS) / 5;
+        const ml = t2 % 13;
+        const t3 = (t2 - ml) / 13;
+        const sh = t3 % 4;
+        const w = (t3 - sh) / 4;
         const allowed = dayAllowed[d];
         const prevWasLeave = origActs[d - 1] === 4 || origActs[d - 1] === 5;
-        const out: Array<{ act: number; nextState: number; penA: number; penB: number }> = [];
+        const out: Array<{ act: number; nextState: number; penA: number; penB: number; softPen: number }> = [];
 
         if (ml < 10) {
           const isUnb = ml >= 5;
           const len = isUnb ? ml - 4 : ml + 1;
           if (len < 5 && w + 1 <= effectiveTarget && allowed.includes(sh)) {
-            out.push({ act: sh, nextState: enc(w + 1, sh, ml + 1, 0, sb), ...edgePens(d, sh, 0) });
+            out.push({ act: sh, nextState: enc(w + 1, sh, ml + 1, 0, r4, sb), ...edgePens(d, sh, 0), softPen: 0 });
           }
-          if (len >= 3 || isUnb) {
-            if (allowed.includes(3)) {
-              out.push({ act: 3, nextState: enc(w, sh, 10, 1, sb), ...edgePens(d, 3, 0) });
+          if (allowed.includes(3)) {
+            if (len >= 4 || isUnb) {
+              out.push({ act: 3, nextState: enc(w, sh, 10, 1, r4, sb), ...edgePens(d, 3, 0), softPen: 0 });
+            } else if (len === 3 && maxShort3 >= 1 && sb === 0) {
+              out.push({ act: 3, nextState: enc(w, sh, 10, 1, r4, 1), ...edgePens(d, 3, 0), softPen: 350 });
             }
-          } else if (allowShortBlock2 && len === 2 && sb === 0 && allowed.includes(3)) {
-            out.push({ act: 3, nextState: enc(w, sh, 10, 1, 1), ...edgePens(d, 3, 25) });
           }
           // Ending work block immediately before ABS/H8 is always exempt (adjAfter)
           if (allowed.includes(4)) {
-            out.push({ act: 4, nextState: enc(w, sh, 10, 0, sb), ...edgePens(d, 4, 0) });
+            out.push({ act: 4, nextState: enc(w, sh, 10, 0, r4, sb), ...edgePens(d, 4, 0), softPen: 0 });
           }
           if (allowed.includes(5)) {
-            out.push({ act: 5, nextState: enc(w, sh, 10, 0, sb), ...edgePens(d, 5, 0) });
+            out.push({ act: 5, nextState: enc(w, sh, 10, 0, r4, sb), ...edgePens(d, 5, 0), softPen: 0 });
           }
         } else {
           const restLen = ml - 9;
           const nextMl = Math.min(12, ml + 1);
-          if (offS < 3 && allowed.includes(3)) {
-            out.push({ act: 3, nextState: enc(w, sh, nextMl, offS + 1, sb), ...edgePens(d, 3, 0) });
+          if (offS < maxPureOff && allowed.includes(3)) {
+            const isR4 = offS === 3 ? 1 : 0;
+            if (r4 + isR4 <= maxRest4) {
+              out.push({
+                act: 3,
+                nextState: enc(w, sh, nextMl, offS + 1, r4 + isR4, sb),
+                ...edgePens(d, 3, 0),
+                softPen: isR4 > 0 ? 12 : 0
+              });
+            }
           }
           if (allowed.includes(4)) {
-            out.push({ act: 4, nextState: enc(w, sh, nextMl, 0, sb), ...edgePens(d, 4, 0) });
+            out.push({ act: 4, nextState: enc(w, sh, nextMl, 0, r4, sb), ...edgePens(d, 4, 0), softPen: 0 });
           }
           if (allowed.includes(5)) {
-            out.push({ act: 5, nextState: enc(w, sh, nextMl, 0, sb), ...edgePens(d, 5, 0) });
+            out.push({ act: 5, nextState: enc(w, sh, nextMl, 0, r4, sb), ...edgePens(d, 5, 0), softPen: 0 });
           }
           if (w + 1 <= effectiveTarget) {
             const nextMlStart = prevWasLeave ? 5 : 0;
             if (sh === 3) {
               for (const ns of [0, 1, 2]) {
                 if (allowed.includes(ns)) {
-                  out.push({ act: ns, nextState: enc(w + 1, ns, nextMlStart, 0, sb), ...edgePens(d, ns, 0) });
+                  out.push({ act: ns, nextState: enc(w + 1, ns, nextMlStart, 0, r4, sb), ...edgePens(d, ns, 0), softPen: 0 });
                 }
               }
             } else if (restLen >= (sh === 2 ? 2 : (prevWasLeave ? 1 : minNonNightRest))) {
               const ns = GEN_NEXT[sh];
               if (allowed.includes(ns)) {
-                const rPen = sh !== 2 && restLen === 1 && !prevWasLeave ? 15 : 0;
-                out.push({ act: ns, nextState: enc(w + 1, ns, nextMlStart, 0, sb), ...edgePens(d, ns, rPen) });
+                const rPen = sh !== 2 && restLen === 1 && !prevWasLeave ? 250 : 0;
+                out.push({ act: ns, nextState: enc(w + 1, ns, nextMlStart, 0, r4, sb), ...edgePens(d, ns, rPen), softPen: 0 });
               }
               if (prevWasLeave && allowed.includes(sh)) {
-                out.push({ act: sh, nextState: enc(w + 1, sh, nextMlStart, 0, sb), ...edgePens(d, sh, 0) });
+                out.push({ act: sh, nextState: enc(w + 1, sh, nextMlStart, 0, r4, sb), ...edgePens(d, sh, 0), softPen: 0 });
               }
             }
           }
@@ -1055,15 +1105,16 @@ export function calculateAbsReadjustments(
       const reachNext = new Int32Array(numStates).fill(-1);
       let termIdx = 0;
       for (const st of activeStates[daysCount]) {
-        const sb = st & 1;
         const t0 = st >> 1;
-        const offS = t0 % 4;
-        const t1 = (t0 - offS) / 4;
-        const ml = t1 % 13;
-        const t2 = (t1 - ml) / 13;
-        const sh = t2 % 4;
-        const w = (t2 - sh) / 4;
-        if (w === effectiveTarget && (sb === 0 || allowShortBlock2)) {
+        const r4 = t0 % 3;
+        const t1 = (t0 - r4) / 3;
+        const offS = t1 % 5;
+        const t2 = (t1 - offS) / 5;
+        const ml = t2 % 13;
+        const t3 = (t2 - ml) / 13;
+        const sh = t3 % 4;
+        const w = (t3 - sh) / 4;
+        if (w === effectiveTarget) {
           reachNext[st] = termIdx++;
         }
       }
@@ -1081,7 +1132,7 @@ export function calculateAbsReadjustments(
           for (const tr of stepTransitions(d, st)) {
             const nxtIdx = reachNext[tr.nextState];
             if (nxtIdx !== -1) {
-              nodeEdges.push({ act: tr.act, nextNode: nxtIdx, penA: tr.penA, penB: tr.penB });
+              nodeEdges.push({ act: tr.act, nextNode: nxtIdx, penA: tr.penA, penB: tr.penB, softPen: tr.softPen });
             }
           }
           if (nodeEdges.length > 0) {
@@ -1100,7 +1151,7 @@ export function calculateAbsReadjustments(
       for (const e of startEdges) {
         const nxtIdx = reachNext[e.nextState];
         if (nxtIdx !== -1) {
-          rootEdges.push({ act: e.act, nextNode: nxtIdx, penA: e.penA, penB: e.penB });
+          rootEdges.push({ act: e.act, nextNode: nxtIdx, penA: e.penA, penB: e.penB, softPen: e.softPen });
         }
       }
       if (rootEdges.length === 0) {
@@ -1252,6 +1303,7 @@ export function calculateAbsReadjustments(
         const c2 = dayCostGen[base + 2];
         const c3 = dayCostGen[base + 3];
 
+        const softMult = mode === 2 && !isFreshBlankSeed ? 1.5 : 1;
         for (let u = 0; u < layer.length; u++) {
           const edges = layer[u];
           let bestVal = Infinity;
@@ -1261,7 +1313,7 @@ export function calculateAbsReadjustments(
             const edge = edges[ei];
             const act = edge.act;
             const actCost = act === 0 ? c0 : act === 1 ? c1 : act === 2 ? c2 : c3;
-            const edgePen = mode === 2 ? edge.penB : (mode === 0 ? edge.penA : 0);
+            const edgePen = (mode === 2 ? edge.penB : (mode === 0 ? edge.penA : 0)) + edge.softPen * softMult;
             const vCost = isLast ? 0 : dpNextGen[edge.nextNode];
             const val = actCost + edgePen + vCost;
             if (val < bestVal) {
@@ -1328,6 +1380,7 @@ export function calculateAbsReadjustments(
         total += baseP;
         weightedTotal += mode === 2 ? baseP : (dayWeights ? covPenaltyA(m, a, n, dayWeights[d], useSoft, tier) : baseP);
       }
+      const softMult = mode === 2 && !isFreshBlankSeed ? 1.5 : 1;
       for (let i = 0; i < dags.length; i++) {
         const dg = dags[i];
         const p = paths[i];
@@ -1338,10 +1391,11 @@ export function calculateAbsReadjustments(
           const edges = dg.layers[d][u];
           for (let ei = 0; ei < edges.length; ei++) {
             if (edges[ei].act === act) {
-              const ep = mode === 2 ? edges[ei].penB : (mode === 0 ? edges[ei].penA : 0);
+              const sPen = edges[ei].softPen * softMult;
+              const ep = (mode === 2 ? edges[ei].penB : (mode === 0 ? edges[ei].penA : 0)) + sPen;
               weightedTotal += ep;
               total += ep;
-              editPenB += edges[ei].penB;
+              editPenB += edges[ei].penB + sPen;
               u = edges[ei].nextNode;
               break;
             }
@@ -1569,18 +1623,28 @@ export function calculateAbsReadjustments(
       relaxCount: number;
     } | null = null;
 
-    for (let ti = 0; ti < absTiers.length; ti++) {
+    // Passes 0..3 = Tiers 0..3 with minRest = 2. The extra final pass is an emergency DIAGNOSTIC
+    // (Tier 3 coverage + minRest = 1, heavy penalty) that only runs when no tier is compliant, so an
+    // infeasible month surfaces as "forced 1-day rest for X on D" instead of random hard-rule breakage.
+    // Its result is never reported as compliant (the validator still flags the 1-day rest).
+    for (let ti = 0; ti < absTiers.length + 1; ti++) {
+      const isEmergencyPass = ti === absTiers.length;
+      if (isEmergencyPass) {
+        if (foundCompliantTier || bestStrictGen) break;
+        s5DeadlineMs = performance.now() + 1500;
+      }
       if (foundCompliantTier && !isGenStrictAlign) break;
       const nowMs = performance.now();
       if (nowMs >= s5DeadlineMs) break;
 
-      const tier = absTiers[ti];
+      const tier: ComplianceTier = isEmergencyPass ? 3 : absTiers[ti];
       const cfg = getTierConfig(tier);
+      const passMinRest = isEmergencyPass ? 1 : cfg.minRest;
       const remBudgetMs = Math.max(0, s5DeadlineMs - nowMs);
-      const s5Share = tier === 0 ? 0.25 : tier === 1 ? 0.30 : tier === 2 ? 0.25 : 0.20;
+      const s5Share = tier === 0 ? 0.20 : tier === 1 ? 0.25 : tier === 2 ? 0.25 : 0.30;
       const remShares = absTiers
         .slice(ti)
-        .reduce((sum, t) => sum + (t === 0 ? 0.25 : t === 1 ? 0.30 : t === 2 ? 0.25 : 0.20), 0);
+        .reduce((sum, t) => sum + (t === 0 ? 0.20 : t === 1 ? 0.25 : t === 2 ? 0.25 : 0.30), 0);
       const tierAllocMs = isGenStrictAlign
         ? remBudgetMs / Math.max(1, absTiers.length - ti)
         : (remShares > 0 ? (remBudgetMs * s5Share) / remShares : remBudgetMs);
@@ -1592,49 +1656,58 @@ export function calculateAbsReadjustments(
       let tierBestDiffCost = Infinity;
       let tierBestMatches = -1;
       let tierBestRelaxCount = Infinity;
+      let tierBestShort3 = Infinity;
       let tierCompliantRestarts = 0;
+      const lockModesToRun: Array<'globalPre' | 'empPre' | 'none'> = isFreshBlankSeed ? ['none'] : lockModes;
 
-      for (const lockMode of lockModes) {
-        if (performance.now() >= tierDeadlineMs) break;
+      for (let lmIdx = 0; lmIdx < lockModesToRun.length; lmIdx++) {
+        const lockMode = lockModesToRun[lmIdx];
+        const lmNow = performance.now();
+        if (lmNow >= tierDeadlineMs) break;
         if (tierBestValidation?.totalViolations === 0 && (!isGenStrictAlign || tierCompliantRestarts >= (isGenDeepAlign ? 5 : 3))) break;
+        const remLockModes = lockModesToRun.length - lmIdx;
+        const lockModeDeadlineMs = Math.min(
+          tierDeadlineMs,
+          lmNow + Math.max(50, (tierDeadlineMs - lmNow) / remLockModes)
+        );
 
         let fallbackToNoneCount = 0;
         const dags: GenDag[] = solverEmps.map((emp, eIdx) => {
           if (fixedMaEmps.includes(emp)) return buildTirGenDag(emp);
-          let dg = buildGeneralDag(emp, eIdx, cfg.minRest, cfg.allowShortBlock2, lockMode);
+          let dg = buildGeneralDag(emp, eIdx, passMinRest, cfg.maxShortBlock3PerEmp, lockMode);
           if (!dg.feasible && lockMode === 'globalPre') {
-            dg = buildGeneralDag(emp, eIdx, cfg.minRest, cfg.allowShortBlock2, 'empPre');
+            dg = buildGeneralDag(emp, eIdx, passMinRest, cfg.maxShortBlock3PerEmp, 'empPre');
             if (!dg.feasible) {
-              dg = buildGeneralDag(emp, eIdx, cfg.minRest, cfg.allowShortBlock2, 'none');
+              dg = buildGeneralDag(emp, eIdx, passMinRest, cfg.maxShortBlock3PerEmp, 'none');
               fallbackToNoneCount++;
             }
           } else if (!dg.feasible && lockMode === 'empPre') {
-            dg = buildGeneralDag(emp, eIdx, cfg.minRest, cfg.allowShortBlock2, 'none');
+            dg = buildGeneralDag(emp, eIdx, passMinRest, cfg.maxShortBlock3PerEmp, 'none');
             fallbackToNoneCount++;
           }
           return dg;
         });
 
-        if (dags.some((g) => !g.feasible) || !hasSufficientGenCapacity(dags, tier)) continue;
+        if (dags.some((g) => !g.feasible) || (!isEmergencyPass && !hasSufficientGenCapacity(dags, tier))) continue;
         if (lockMode !== 'none' && fallbackToNoneCount > Math.floor(G / 2)) continue;
 
         const genDayActMasks = buildGenDayActMasks(dags);
         const origPathsValid = dags.map((dg) => isGenPathValid(dg, dg.origActs));
         const validOrigCount = origPathsValid.filter(Boolean).length;
-        if (cfg.minRest === 2 && validOrigCount < Math.max(2, G - 3)) {
+        if (!isFreshBlankSeed && tier === 0 && validOrigCount < Math.max(2, G - 3)) {
           tierDeadlineMs = Math.min(tierDeadlineMs, performance.now() + 250);
         }
         const numRestarts =
           lockMode === 'none'
-            ? cfg.minRest === 2
-              ? validOrigCount < Math.max(2, G - 3)
-                ? 1
-                : 4
-              : 8
+            ? isFreshBlankSeed
+              ? 6
+              : tier === 0 && validOrigCount < Math.max(2, G - 3)
+                ? 2
+                : 6
             : 2;
 
         for (let restart = 0; restart < numRestarts; restart++) {
-          if (performance.now() >= tierDeadlineMs) break;
+          if (performance.now() >= lockModeDeadlineMs) break;
 
           gDayWeights.fill(1);
           const curM = new Int32Array(daysCount);
@@ -1652,7 +1725,7 @@ export function calculateAbsReadjustments(
             }
           }
 
-          const deepOnlyRestart = lockMode === 'none' && restart >= 2;
+          const deepOnlyRestart = isFreshBlankSeed || (lockMode === 'none' && restart >= 2);
           const initMode: 0 | 1 = deepOnlyRestart ? 1 : 0;
 
           if (restart === 0) {
@@ -1755,7 +1828,7 @@ export function calculateAbsReadjustments(
             let temp = deepOnlyRestart ? 1600 : 300;
             let cool = deepOnlyRestart ? 0.994 : 0.985;
             for (let step = 0; step < saSteps && bestRH > 0; step++) {
-              if ((step & 15) === 0 && performance.now() >= tierDeadlineMs) break;
+              if ((step & 15) === 0 && performance.now() >= lockModeDeadlineMs) break;
 
               if (!deepOnlyRestart && step === gentleSteps) {
                 paths = bestRPaths.map((p) => p);
@@ -1849,8 +1922,8 @@ export function calculateAbsReadjustments(
           runGenSweeps(6, false, 2);
 
           // Pairwise 2-employee zero-noise minimization across modified employees
-          for (let pass = 0; pass < 2; pass++) {
-            if (performance.now() >= tierDeadlineMs) break;
+          for (let pass = 0; pass < (isFreshBlankSeed ? 0 : 2); pass++) {
+            if (performance.now() >= lockModeDeadlineMs) break;
             let pairImproved = false;
             const changedEmps: number[] = [];
             for (let i = 0; i < G; i++) {
@@ -1862,9 +1935,9 @@ export function calculateAbsReadjustments(
               }
             }
             for (let aIdx = 0; aIdx < changedEmps.length; aIdx++) {
-              if (performance.now() >= tierDeadlineMs) break;
+              if (performance.now() >= lockModeDeadlineMs) break;
               for (let bIdx = aIdx + 1; bIdx < changedEmps.length; bIdx++) {
-                if (performance.now() >= tierDeadlineMs) break;
+                if (performance.now() >= lockModeDeadlineMs) break;
                 const i1 = changedEmps[aIdx];
                 const i2 = changedEmps[bIdx];
                 const baseScore = evalGenCov(dags, paths, curM, curA, curN, null, 2, tier);
@@ -1917,6 +1990,14 @@ export function calculateAbsReadjustments(
           );
 
           const candMatches = s5PrefEmpIdx !== -1 ? countGenMatches(candidateRows) : 0;
+          const candShort3 = countRowsShort3Blocks(
+            candidateRows,
+            rotatingEmployees,
+            dateColumns,
+            priorRoster,
+            targetYear,
+            targetMonth
+          );
           if (candidateRep.totalViolations === 0) tierCompliantRestarts++;
 
           const isBetterInTier =
@@ -1932,7 +2013,13 @@ export function calculateAbsReadjustments(
                 : isGenStrictAlign
                   ? candMatches > tierBestMatches ||
                     (candMatches === tierBestMatches && finalEval.editPenB < tierBestDiffCost)
-                  : finalEval.editPenB < tierBestDiffCost));
+                  : isFreshBlankSeed
+                    ? candRelax.length < tierBestRelaxCount ||
+                      (candRelax.length === tierBestRelaxCount && candShort3 < tierBestShort3) ||
+                      (candRelax.length === tierBestRelaxCount &&
+                        candShort3 === tierBestShort3 &&
+                        finalEval.editPenB < tierBestDiffCost)
+                    : finalEval.editPenB < tierBestDiffCost));
 
           if (isBetterInTier) {
             tierBestRows = candidateRows;
@@ -1941,6 +2028,7 @@ export function calculateAbsReadjustments(
             tierBestDiffCost = finalEval.editPenB;
             tierBestMatches = candMatches;
             tierBestRelaxCount = candRelax.length;
+            tierBestShort3 = candShort3;
           }
 
           const hardRep = tier === 3
@@ -1955,12 +2043,18 @@ export function calculateAbsReadjustments(
                 [],
                 { tier: 3 }
               );
+          // Rank fallbacks like the generator: other hard rules >> coverage >> forced 1-day rests.
+          const forced1d = hardRep.warnings.filter((w) => w.includes('has 1-day OFF rest')).length;
+          const hardScore =
+            Math.max(0, hardRep.totalViolations - hardRep.understaffedDaysCount - forced1d) * 1e6 +
+            hardRep.understaffedDaysCount * 1e3 +
+            forced1d;
           const isBetterFallback =
             !bestRepairedRows ||
-            hardRep.totalViolations < bestRepairedHardTotal ||
-            (hardRep.totalViolations === bestRepairedHardTotal &&
+            hardScore < bestRepairedHardTotal ||
+            (hardScore === bestRepairedHardTotal &&
               candidateRep.totalViolations < bestRepairedValidation.totalViolations) ||
-            (hardRep.totalViolations === bestRepairedHardTotal &&
+            (hardScore === bestRepairedHardTotal &&
               candidateRep.totalViolations === bestRepairedValidation.totalViolations &&
               finalEval.editPenB < bestRepairedDiffCost);
 
@@ -1969,7 +2063,7 @@ export function calculateAbsReadjustments(
             bestRepairedValidation = candidateRep;
             bestRepairedTier = tier;
             bestRepairedRelaxations = candRelax;
-            bestRepairedHardTotal = hardRep.totalViolations;
+            bestRepairedHardTotal = hardScore;
             bestRepairedDiffCost = finalEval.editPenB;
           }
 
@@ -1978,32 +2072,54 @@ export function calculateAbsReadjustments(
       }
 
       if (tierBestRows && tierBestValidation && tierBestValidation.totalViolations === 0) {
+        let outTier: ComplianceTier = tier;
+        let outVal = tierBestValidation;
+        let outRelax = tierBestRelaxations;
+        const actualMaxTier = outRelax.reduce((mx, r) => Math.max(mx, r.tier), 0) as ComplianceTier;
+        if (actualMaxTier < outTier) {
+          const promRelax: RelaxationRecord[] = [];
+          const promVal = validateScheduleCompliance(
+            tierBestRows,
+            dateColumns,
+            priorRoster,
+            targetYear,
+            targetMonth,
+            targetWorkingDays,
+            [],
+            { tier: actualMaxTier, relaxations: promRelax }
+          );
+          if (promVal.totalViolations === 0) {
+            outTier = actualMaxTier;
+            outVal = promVal;
+            outRelax = promRelax;
+          }
+        }
         if (isGenStrictAlign) {
           const isBetterGenStrict = isGenDeepAlign
             ? !bestStrictGen ||
               tierBestMatches > bestStrictGen.matches ||
-              (tierBestMatches === bestStrictGen.matches && tierBestRelaxCount < bestStrictGen.relaxCount) ||
+              (tierBestMatches === bestStrictGen.matches && outRelax.length < bestStrictGen.relaxCount) ||
               (tierBestMatches === bestStrictGen.matches &&
-                tierBestRelaxCount === bestStrictGen.relaxCount &&
-                tier < bestStrictGen.tier)
+                outRelax.length === bestStrictGen.relaxCount &&
+                outTier < bestStrictGen.tier)
             : !bestStrictGen ||
               tierBestMatches > bestStrictGen.matches ||
-              (tierBestMatches === bestStrictGen.matches && tier < bestStrictGen.tier);
+              (tierBestMatches === bestStrictGen.matches && outTier < bestStrictGen.tier);
           if (isBetterGenStrict) {
             bestStrictGen = {
               rows: tierBestRows,
-              validation: tierBestValidation,
-              tier,
-              relaxations: tierBestRelaxations,
+              validation: outVal,
+              tier: outTier,
+              relaxations: outRelax,
               matches: tierBestMatches,
-              relaxCount: tierBestRelaxCount
+              relaxCount: outRelax.length
             };
           }
         } else {
           bestRepairedRows = tierBestRows;
-          bestRepairedValidation = tierBestValidation;
-          bestRepairedTier = tier;
-          bestRepairedRelaxations = tierBestRelaxations;
+          bestRepairedValidation = outVal;
+          bestRepairedTier = outTier;
+          bestRepairedRelaxations = outRelax;
           foundCompliantTier = true;
           break;
         }
@@ -2059,7 +2175,30 @@ export function calculateAbsReadjustments(
       }
     }
 
-    if (bestRepairedRows && (foundCompliantTier || bestRepairedValidation.totalViolations < currentValidation.totalViolations)) {
+    // Compare against the input with the same hard-rule ranking used for fallbacks, so a
+    // forced-1-day-rest diagnosis (score 1 per rest) beats leaving norm/coverage broken (1e6 each).
+    const origHardRep = validateScheduleCompliance(
+      workingRows,
+      dateColumns,
+      priorRoster,
+      targetYear,
+      targetMonth,
+      targetWorkingDays,
+      [],
+      { tier: 3 }
+    );
+    const origForced1d = origHardRep.warnings.filter((w) => w.includes('has 1-day OFF rest')).length;
+    const origHardScore =
+      Math.max(0, origHardRep.totalViolations - origHardRep.understaffedDaysCount - origForced1d) * 1e6 +
+      origHardRep.understaffedDaysCount * 1e3 +
+      origForced1d;
+    if (
+      bestRepairedRows &&
+      (foundCompliantTier ||
+        bestRepairedHardTotal < origHardScore ||
+        (bestRepairedHardTotal === origHardScore &&
+          bestRepairedValidation.totalViolations < currentValidation.totalViolations))
+    ) {
       for (const emp of allEmployees) {
         workingRows[emp] = { ...bestRepairedRows[emp] };
       }
@@ -2133,5 +2272,77 @@ export function calculateAbsReadjustments(
     validation: currentValidation,
     tier: finalTier,
     relaxations: finalRelaxations
+  };
+}
+
+/**
+ * Public entry point. Wraps the core solver with:
+ *  - excluded-employee handling (their rows are passed through untouched and never solved for);
+ *  - a final hard-rule audit: Tier 3 may only mean "M or A short by 1". If the returned rows break
+ *    ANY other rule (streak, post-Night rest, N->M/A, A->M->N->A order, exact norm after ABS/H8,
+ *    fixed staff, 1-day rest, ...), needsManualReview = true and every violation is listed;
+ *  - the forced-1-day-rest report (employee + date), same as generateBalancedSchedule.
+ */
+export function calculateAbsReadjustments(
+  rows: Record<string, Record<string, string>>,
+  dateColumns: { index: number; date: Date; isoDate: string }[],
+  priorRoster: RosterData | null,
+  targetYear: number,
+  targetMonth: number,
+  targetWorkingDays: number,
+  variantSeed: number = 0,
+  preferredEmployeeSchedule?: { employee: string; shifts: Record<string, string> },
+  alignmentMode: 'normal' | 'strict' | 'deep' = 'normal',
+  excludedEmployees: string[] = []
+): ReadjustmentProposal {
+  const excludedSet = new Set(excludedEmployees);
+  const solverRows: Record<string, Record<string, string>> = {};
+  for (const emp of Object.keys(rows)) {
+    if (!excludedSet.has(emp)) solverRows[emp] = rows[emp];
+  }
+
+  const proposal = calculateAbsReadjustmentsCore(
+    solverRows,
+    dateColumns,
+    priorRoster,
+    targetYear,
+    targetMonth,
+    targetWorkingDays,
+    variantSeed,
+    preferredEmployeeSchedule,
+    alignmentMode
+  );
+
+  const updatedRows: Record<string, Record<string, string>> = {};
+  for (const emp of Object.keys(rows)) {
+    updatedRows[emp] = excludedSet.has(emp) ? { ...rows[emp] } : proposal.updatedRows[emp] ?? { ...rows[emp] };
+  }
+
+  // Tier 3 is the loosest legal tier: any violation it still reports is a hard-rule breach.
+  const hardRep = validateScheduleCompliance(
+    updatedRows,
+    dateColumns,
+    priorRoster,
+    targetYear,
+    targetMonth,
+    targetWorkingDays,
+    excludedEmployees,
+    { tier: 3 }
+  );
+  const needsManualReview = hardRep.totalViolations > 0;
+  const forcedOneDayRests: Array<{ employee: string; isoDate: string }> = [];
+  const restRe = /^(.+?) has 1-day OFF rest on (\d{4}-\d{2}-\d{2})/;
+  for (const w of hardRep.warnings) {
+    const m = restRe.exec(w);
+    if (m) forcedOneDayRests.push({ employee: m[1], isoDate: m[2] });
+  }
+
+  return {
+    ...proposal,
+    updatedRows,
+    tier: needsManualReview ? 3 : proposal.tier,
+    needsManualReview,
+    hardViolations: needsManualReview ? [...hardRep.warnings] : [],
+    forcedOneDayRests
   };
 }

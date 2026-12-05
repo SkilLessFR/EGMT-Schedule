@@ -48,6 +48,9 @@ import {
   createCsrDpBuffers,
   solveCsrDagPath,
   calcCsrPathEdgePen,
+  calcCsrPathRest4Count,
+  countRowsShort3Blocks,
+  countRowsRest4Blocks,
   fastTierCovPenalty,
   checkMonthEndHandoffSafe,
   type EmpDag
@@ -171,7 +174,7 @@ export function generateBalancedSchedule(
     }
 
     const finalTier: ComplianceTier = proposal.tier ?? 0;
-    const finalRelax: RelaxationRecord[] = proposal.relaxations ?? [];
+    const finalRelax: RelaxationRecord[] = [];
     const finalValidation = validateScheduleCompliance(
       finalRows,
       dateColumns,
@@ -291,9 +294,9 @@ export function generateBalancedSchedule(
 
   const isLowWorkRatio = (targetWorkingDays / daysCount) < 0.644;
   const BALANCED_TEMPLATES = rotatingEmployees.length >= 10
-    ? [...LARGE_TEAM_3N_TEMPLATES, ...(isLowWorkRatio ? LOW_DENSITY_TEMPLATES : []), ...STANDARD_TEMPLATES]
+    ? [...LARGE_TEAM_3N_TEMPLATES, ...STANDARD_TEMPLATES, ...(isLowWorkRatio ? LOW_DENSITY_TEMPLATES : [])]
     : isLowWorkRatio
-      ? [...LOW_DENSITY_TEMPLATES, ...STANDARD_TEMPLATES]
+      ? [...STANDARD_TEMPLATES, ...LOW_DENSITY_TEMPLATES]
       : STANDARD_TEMPLATES;
 
   // Pre-configured slot sets ensuring optimal coverage across variable team sizes
@@ -428,8 +431,10 @@ export function generateBalancedSchedule(
   let bestReport: ScheduleValidationReport | null = null;
   let bestRelaxations: RelaxationRecord[] = [];
   let bestScoreValue = Infinity;
+  let bestShort3 = Infinity;
   let bestHandoffSafe = false;
   let finalSeed = seed;
+  const maxStage2EarlyShort3 = Math.max(2, Math.floor(rotatingEmployees.length * 0.35));
 
   const isMonthEndHandoffSafe = (rows: Record<string, Record<string, string>>): boolean =>
     checkMonthEndHandoffSafe(
@@ -727,36 +732,46 @@ export function generateBalancedSchedule(
               );
         hardCheckViol = hardRep.totalViolations;
       }
+      const curShort3 = countRowsShort3Blocks(
+        candidateRows,
+        rotatingEmployees,
+        dateColumns,
+        roster,
+        targetYear,
+        targetMonth
+      );
       const curScore =
         hardCheckViol * 10000000 +
         (tier2Rep.isFullyCompliant ? 0 : 100000) +
         scoreReport(tier2Rep, curHandoffSafe) * 10 +
-        scoreReport(testReport, curHandoffSafe);
+        scoreReport(testReport, curHandoffSafe) +
+        curShort3 * 5;
 
       if (!bestReport || curScore < bestScoreValue) {
         bestResultRows = candidateRows;
         bestReport = testReport;
         bestRelaxations = candRelax;
         bestScoreValue = curScore;
+        bestShort3 = curShort3;
         bestHandoffSafe = curHandoffSafe;
         finalSeed = config.attemptSeed;
-        if (testReport.isFullyCompliant && curHandoffSafe) {
+        if (testReport.isFullyCompliant && curHandoffSafe && curShort3 === 0) {
           break;
         }
-        if (minTier < 2 && tier2Rep.isFullyCompliant && curHandoffSafe) {
+        if (minTier < 2 && tier2Rep.isFullyCompliant && curHandoffSafe && curShort3 === 0) {
           stage2FoundTier2Safe = true;
           break;
         }
       }
     }
 
-    if ((bestReport?.isFullyCompliant && bestHandoffSafe) || stage2FoundTier2Safe) {
+    if (((bestReport?.isFullyCompliant && bestHandoffSafe) || stage2FoundTier2Safe) && bestShort3 <= maxStage2EarlyShort3) {
       break;
     }
     }
   }
 
-  if (bestReport?.isFullyCompliant && bestHandoffSafe && prefEmpIdx === -1) {
+  if (bestReport?.isFullyCompliant && bestHandoffSafe && prefEmpIdx === -1 && bestShort3 <= maxStage2EarlyShort3) {
     return {
       month: targetMonth,
       year: targetYear,
@@ -829,16 +844,20 @@ export function generateBalancedSchedule(
     const buildEmpDag = (
       history: string[],
       minNonNightRest: number,
-      allowShortBlock2: boolean,
-      adjLeaveBefore: boolean
+      maxShort3: number,
+      adjLeaveBefore: boolean,
+      maxRest4: number = 2,
+      histRestHasLeave: boolean = false
     ): EmpDag =>
       buildStage3EmpDag(
         history,
         daysCount,
         targetWorkingDays,
         minNonNightRest,
-        allowShortBlock2,
-        adjLeaveBefore
+        maxShort3,
+        adjLeaveBefore,
+        maxRest4,
+        histRestHasLeave
       );
 
     const csrBufs = createCsrDpBuffers(daysCount);
@@ -865,12 +884,12 @@ export function generateBalancedSchedule(
         const n0 = otherN[d];
         const dw = dayWeights ? dayWeights[d] : 1;
         const base = d * 4;
-        const rGapA = preferMinRelax && tier === 3 && (m0 === 0 || a0 + 1 < 2) ? 500 : 0;
-        const rGapM = preferMinRelax && tier === 3 && a0 < 2 ? 500 : 0;
+        const rGapA = preferMinRelax && tier === 3 && (m0 === 0 || a0 + 1 < 2) ? 900 : 0;
+        const rGapM = preferMinRelax && tier === 3 && a0 < 2 ? 900 : 0;
         const rGapN =
-          (preferMinRelax && tier >= 2 && n0 + 1 >= 3 ? 350 : 0) +
-          (preferMinRelax && tier === 3 && (m0 === 0 || a0 < 2) ? 500 : 0);
-        const rGapOff = preferMinRelax && tier === 3 && (m0 === 0 || a0 < 2) ? 500 : 0;
+          (preferMinRelax && tier >= 2 && n0 + 1 >= 3 ? 650 : 0) +
+          (preferMinRelax && tier === 3 && (m0 === 0 || a0 < 2) ? 900 : 0);
+        const rGapOff = preferMinRelax && tier === 3 && (m0 === 0 || a0 < 2) ? 900 : 0;
         dayCostScratch[base + 0] =
           fastTierCovPenalty(m0, a0 + 1, n0, dw, allowN3, allowGap) +
           (noise ? noise[base + 0] : 0) +
@@ -892,7 +911,8 @@ export function generateBalancedSchedule(
           (usePref ? prefDayBonus[base + 3] : 0) +
           rGapOff;
       }
-      return solveCsrDagPath(dag, csrBufs, daysCount, preferMinRelax ? 30 : 1);
+      const edgeScale = preferMinRelax ? 6 : 4;
+      return solveCsrDagPath(dag, csrBufs, daysCount, edgeScale, 1);
     };
 
     const buildRowsFromPaths = (paths: number[][]): Record<string, Record<string, string>> => {
@@ -1100,7 +1120,12 @@ export function generateBalancedSchedule(
       const activeTailWork = getActiveTailBlock(sanitizedHist);
       const idxBefore = rawHist.length - 1 - activeTailWork.length;
       const adjLeaveBefore = idxBefore >= 0 && LEAVE_CODES.has(rawHist[idxBefore]);
-      return { sanitizedHist, adjLeaveBefore };
+      let restTailStart = rawHist.length;
+      while (restTailStart > 0 && !['A', 'M', 'N', 'MID'].includes(sanitizedHist[restTailStart - 1])) {
+        restTailStart--;
+      }
+      const histRestHasLeave = rawHist.slice(restTailStart).some((s) => LEAVE_CODES.has(s));
+      return { sanitizedHist, adjLeaveBefore, histRestHasLeave };
     });
 
     const priorBestPaths = stage2BestRows
@@ -1182,7 +1207,7 @@ export function generateBalancedSchedule(
             (want && ACT_SHIFT[a] === want ? -1000 : 0) + (prefNoise ? prefNoise[base + a] : 0);
         }
       }
-      return solveCsrDagPath(dag, csrBufs, daysCount, 1);
+      return solveCsrDagPath(dag, csrBufs, daysCount, 0.2, 0.05);
     };
     const evalPathPrefBonus = (path: number[]): number => {
       if (prefEmpIdx === -1) return 0;
@@ -1252,81 +1277,114 @@ export function generateBalancedSchedule(
       curA: Int32Array,
       curN: Int32Array,
       tier: ComplianceTier
-    ): { hard: number; obj: number } => {
+    ): { hard: number; relaxObj: number; rest4: number; covTotal: number; obj: number } => {
       const cov = evalCovWeighted(curM, curA, curN, null, tier);
-      let penObj = 0;
+      let relaxPen = 0;
+      let rest4 = 0;
       for (let i = 0; i < R; i++) {
-        penObj += calcPathEdgePen(dags[i], paths[i]) * 30;
+        relaxPen += calcPathEdgePen(dags[i], paths[i]) * 6;
+        rest4 += calcCsrPathRest4Count(dags[i], paths[i], daysCount);
       }
       let extraSoft = 0;
       for (let d = 0; d < daysCount; d++) {
-        if (curN[d] >= 3) extraSoft += 350;
+        if (curN[d] >= 3) extraSoft += 650;
         if (tier === 3 && (curM[d] === 0 || curA[d] + fixedAfternoonCoverage[d] < 2)) {
-          extraSoft += 500;
+          extraSoft += 900;
         }
       }
-      return { hard: cov.hard, obj: cov.total + penObj + extraSoft };
+      const relaxObj = relaxPen + extraSoft;
+      return { hard: cov.hard, relaxObj, rest4, covTotal: cov.total, obj: cov.total + relaxObj + rest4 * 12 };
     };
 
-    const minimizeRelaxationsForColleagues = (
+    const polishColleaguesPostFeas = (
       dags: EmpDag[],
       paths: number[][],
       curM: Int32Array,
       curA: Int32Array,
       curN: Int32Array,
-      tier: ComplianceTier
+      tier: ComplianceTier,
+      deadlineMs: number
     ): void => {
-      if (!isDeepAlign || tier === 0) return;
       if (evalCovWeighted(curM, curA, curN, null, tier).hard > 0) return;
 
-      for (let sweep = 0; sweep < 3; sweep++) {
-        let changed = false;
-        for (let eIdx = 0; eIdx < R; eIdx++) {
-          if (eIdx === prefEmpIdx) continue;
-          const oldP = paths[eIdx];
-          const before = calcTeamRelaxObj(dags, paths, curM, curA, curN, tier);
-          addPath(oldP, -1, curM, curA, curN);
-          const newP = solveBestPath(dags[eIdx], curM, curA, curN, null, null, tier, eIdx, true);
-          paths[eIdx] = newP;
-          addPath(newP, 1, curM, curA, curN);
-          const after = calcTeamRelaxObj(dags, paths, curM, curA, curN, tier);
-          if (after.hard === 0 && after.obj < before.obj) {
-            changed = true;
-          } else {
-            addPath(newP, -1, curM, curA, curN);
-            paths[eIdx] = oldP;
-            addPath(oldP, 1, curM, curA, curN);
+      const runColleagueSweeps = (sweeps: number) => {
+        for (let sweep = 0; sweep < sweeps; sweep++) {
+          let changed = false;
+          for (let eIdx = 0; eIdx < R; eIdx++) {
+            if (eIdx === prefEmpIdx) continue;
+            const oldP = paths[eIdx];
+            const before = calcTeamRelaxObj(dags, paths, curM, curA, curN, tier);
+            addPath(oldP, -1, curM, curA, curN);
+            const newP = solveBestPath(dags[eIdx], curM, curA, curN, null, null, tier, eIdx, true);
+            paths[eIdx] = newP;
+            addPath(newP, 1, curM, curA, curN);
+            const after = calcTeamRelaxObj(dags, paths, curM, curA, curN, tier);
+            if (after.hard === 0 && after.obj < before.obj) {
+              changed = true;
+            } else {
+              addPath(newP, -1, curM, curA, curN);
+              paths[eIdx] = oldP;
+              addPath(oldP, 1, curM, curA, curN);
+            }
+          }
+          if (!changed) break;
+        }
+      };
+
+      runColleagueSweeps(2);
+      const othersPool = empPool.filter((e) => e !== prefEmpIdx);
+      if (othersPool.length < 2) return;
+
+      // Minimize relaxations (SHORT_BLOCK_3, NIGHT_OVER_2, COVERAGE_GAP) and 4-day rests via 2/3-colleague LNS
+      const maxMoves = tier > 0 ? 50 : 20;
+      for (let move = 0; move < maxMoves; move++) {
+        if (performance.now() >= deadlineMs) break;
+        const relaxedEmps: number[] = [];
+        for (const i of othersPool) {
+          if (calcPathEdgePen(dags[i], paths[i]) > 0) {
+            relaxedEmps.push(i);
+            continue;
+          }
+          for (let d = 0; d < daysCount; d++) {
+            if (paths[i][d] < 3 && (curN[d] >= 3 || (tier === 3 && (curM[d] === 0 || curA[d] + fixedAfternoonCoverage[d] < 2)))) {
+              relaxedEmps.push(i);
+              break;
+            }
           }
         }
-        if (!changed) break;
-      }
+        const targetEmps =
+          relaxedEmps.length > 0
+            ? relaxedEmps
+            : othersPool.filter((i) => calcCsrPathRest4Count(dags[i], paths[i], daysCount) > 0);
+        if (targetEmps.length === 0) break;
 
-      for (let i = 0; i < R; i++) {
-        if (i === prefEmpIdx) continue;
-        if (calcPathEdgePen(dags[i], paths[i]) === 0) continue;
-        for (let j = 0; j < R; j++) {
-          if (j === prefEmpIdx || j === i) continue;
-          const oldI = paths[i];
-          const oldJ = paths[j];
-          const before = calcTeamRelaxObj(dags, paths, curM, curA, curN, tier);
-          addPath(oldI, -1, curM, curA, curN);
-          addPath(oldJ, -1, curM, curA, curN);
-          const newI = solveBestPath(dags[i], curM, curA, curN, null, null, tier, i, true);
-          paths[i] = newI;
-          addPath(newI, 1, curM, curA, curN);
-          const newJ = solveBestPath(dags[j], curM, curA, curN, null, null, tier, j, true);
-          paths[j] = newJ;
-          addPath(newJ, 1, curM, curA, curN);
-          const after = calcTeamRelaxObj(dags, paths, curM, curA, curN, tier);
-          if (after.hard === 0 && after.obj < before.obj) {
-            break;
-          } else {
-            addPath(newI, -1, curM, curA, curN);
-            addPath(newJ, -1, curM, curA, curN);
-            paths[i] = oldI;
-            paths[j] = oldJ;
-            addPath(oldI, 1, curM, curA, curN);
-            addPath(oldJ, 1, curM, curA, curN);
+        const anchor = targetEmps[Math.floor(nextRand() * targetEmps.length)];
+        const k = Math.min(othersPool.length, move % 3 === 0 ? 3 : 2);
+        const group = [anchor];
+        shuffleStage3(othersPool);
+        for (const c of othersPool) {
+          if (group.length >= k) break;
+          if (!group.includes(c)) group.push(c);
+        }
+        const before = calcTeamRelaxObj(dags, paths, curM, curA, curN, tier);
+        const saved = group.map((g) => paths[g]);
+        for (const g of group) addPath(paths[g], -1, curM, curA, curN);
+        for (let gi = 0; gi < group.length; gi++) {
+          const g = group[gi];
+          const amp = gi === 0 && move % 2 === 1 ? 50 : 12;
+          for (let nk = 0; nk < noise.length; nk++) noise[nk] = nextRand() * amp;
+          const np = solveBestPath(dags[g], curM, curA, curN, null, noise, tier, g, true);
+          paths[g] = np;
+          addPath(np, 1, curM, curA, curN);
+        }
+        const after = calcTeamRelaxObj(dags, paths, curM, curA, curN, tier);
+        if (after.hard === 0 && after.obj < before.obj) {
+          runColleagueSweeps(1);
+        } else {
+          for (let gi = 0; gi < group.length; gi++) {
+            addPath(paths[group[gi]], -1, curM, curA, curN);
+            paths[group[gi]] = saved[gi];
+            addPath(saved[gi], 1, curM, curA, curN);
           }
         }
       }
@@ -1336,12 +1394,14 @@ export function generateBalancedSchedule(
     if (prefEmpIdx !== -1) {
       const topTier = activeTiers[activeTiers.length - 1];
       const maxTierCfg = getTierConfig(topTier);
-      const { sanitizedHist, adjLeaveBefore } = stage3EmpData[prefEmpIdx];
+      const { sanitizedHist, adjLeaveBefore, histRestHasLeave } = stage3EmpData[prefEmpIdx];
       const maxDag = buildEmpDag(
         sanitizedHist,
         maxTierCfg.minRest,
-        maxTierCfg.allowShortBlock2,
-        maxTierCfg.allowShortBlock2 && adjLeaveBefore
+        maxTierCfg.maxShortBlock3PerEmp,
+        adjLeaveBefore,
+        maxTierCfg.maxRest4PerEmp,
+        histRestHasLeave
       );
       if (maxDag.feasible) {
         const idealPath = solveIdealPrefPath(maxDag);
@@ -1370,12 +1430,19 @@ export function generateBalancedSchedule(
     for (let ti = 0; ti < activeTiers.length && !skipStage3ForCeiling; ti++) {
       const tier = activeTiers[ti];
       const cfg = getTierConfig(tier);
-      const dags = stage3EmpData.map(({ sanitizedHist, adjLeaveBefore }) =>
-        buildEmpDag(sanitizedHist, cfg.minRest, cfg.allowShortBlock2, cfg.allowShortBlock2 && adjLeaveBefore)
+      const dags = stage3EmpData.map(({ sanitizedHist, adjLeaveBefore, histRestHasLeave }) =>
+        buildEmpDag(
+          sanitizedHist,
+          cfg.minRest,
+          cfg.maxShortBlock3PerEmp,
+          adjLeaveBefore,
+          cfg.maxRest4PerEmp,
+          histRestHasLeave
+        )
       );
       if (dags.some((g) => !g.feasible)) {
         const s2Hit = tryStage2AtTier(tier);
-        if (s2Hit) return s2Hit;
+        if (s2Hit) return prefEmpIdx !== -1 ? { ...s2Hit, maxAlignedDays: maxPossibleDagMatches } : s2Hit;
         continue;
       }
 
@@ -1384,7 +1451,7 @@ export function generateBalancedSchedule(
         addQuickDagFallback(dags, tier, seed);
         for (let tj = ti; tj < activeTiers.length; tj++) {
           const s2Hit = tryStage2AtTier(activeTiers[tj]);
-          if (s2Hit) return s2Hit;
+          if (s2Hit) return prefEmpIdx !== -1 ? { ...s2Hit, maxAlignedDays: maxPossibleDagMatches } : s2Hit;
         }
         break;
       }
@@ -1406,7 +1473,7 @@ export function generateBalancedSchedule(
           addQuickDagFallback(dags, tier, seed);
         }
         const s2Hit = tryStage2AtTier(tier);
-        if (s2Hit) return s2Hit;
+        if (s2Hit) return prefEmpIdx !== -1 ? { ...s2Hit, maxAlignedDays: maxPossibleDagMatches } : s2Hit;
         continue;
       }
 
@@ -1418,7 +1485,7 @@ export function generateBalancedSchedule(
           ? solveIdealPrefPath(dags[prefEmpIdx])
           : null;
       const tierDagMaxMatches = tierStoianIdeal ? countPathMatches(tierStoianIdeal) : 0;
-      const numRestarts = isDeepAlign ? 10 : isStrictAlign ? 8 : (tier === 0 ? 6 : tier === 1 ? 6 : 10);
+      const numRestarts = isDeepAlign ? 10 : isStrictAlign ? 8 : (tier === 0 ? 6 : 8);
       let compliantRestarts = 0;
       let tierBestMatches = -1;
       let tierBestRelaxCount = Infinity;
@@ -1446,6 +1513,19 @@ export function generateBalancedSchedule(
         if (s2Rep.isFullyCompliant) {
           const s2Safe = isMonthEndHandoffSafe(stage2BestRows);
           const s2Matches = prefEmpIdx !== -1 ? countMatchedDays(stage2BestRows) : 0;
+          const s2Rest4 = countRowsRest4Blocks(
+            stage2BestRows,
+            rotatingEmployees,
+            dateColumns,
+            roster,
+            targetYear,
+            targetMonth
+          );
+          const s2RelaxWeight = s2Relax.reduce((acc, r) => {
+            if (r.rule === 'COVERAGE_GAP') return acc + 900;
+            if (r.rule === 'NIGHT_OVER_2') return acc + 650;
+            return acc + 400; // SHORT_BLOCK_3
+          }, 0);
           tierBestMatches = s2Matches;
           tierBestRelaxCount = s2Relax.length;
           tierBestWinner = {
@@ -1455,12 +1535,12 @@ export function generateBalancedSchedule(
             handoffSafe: s2Safe,
             seed: stage2BestSeed,
             score: isDeepAlign
-              ? -s2Matches * 1000000 + s2Relax.length * 1000 + (s2Safe ? 0 : 100)
+              ? -s2Matches * 1000000 + s2Relax.length * 1000 + (s2Safe ? 0 : 100) + s2Rest4 * 2
               : isStrictAlign
-                ? -s2Matches * 100000 + (s2Safe ? 0 : 10000) + s2Relax.length * 10
-                : (s2Safe ? 0 : 10000) + s2Relax.length * 10 - s2Matches * 100
+                ? -s2Matches * 100000 + (s2Safe ? 0 : 10000) + s2Relax.length * 100 + s2Rest4 * 2
+                : (s2Safe ? 0 : 100000) + s2RelaxWeight + s2Rest4 * 12
           };
-          if (s2Safe && prefEmpIdx === -1) {
+          if (s2Safe && prefEmpIdx === -1 && s2Relax.length === 0) {
             return {
               month: targetMonth,
               year: targetYear,
@@ -1471,8 +1551,8 @@ export function generateBalancedSchedule(
               validation: tierBestWinner.report,
               seed: tierBestWinner.seed,
               excludedEmployees: options.excludedEmployees ?? [],
-              tier,
-              relaxations: tierBestWinner.relaxations,
+              tier: 0,
+              relaxations: [],
               needsManualReview: false,
               elapsedMs: Math.round(performance.now() - startTimeMs)
             };
@@ -1483,7 +1563,7 @@ export function generateBalancedSchedule(
       for (let restart = 0; restart < numRestarts; restart++) {
         if (performance.now() >= tierDeadlineMs) break;
         if (prefEmpIdx === -1) {
-          if (tierBestWinner?.handoffSafe) break;
+          if (tierBestWinner?.handoffSafe && (tierBestRelaxCount === 0 || compliantRestarts >= 3)) break;
           if (tierBestWinner && (compliantRestarts >= 3 || restart >= 4)) break;
         } else if (!isStrictAlign) {
           if (tierBestWinner?.handoffSafe && compliantRestarts >= 3) break;
@@ -1533,7 +1613,6 @@ export function generateBalancedSchedule(
             addPath(paths[eIdx], 1, curM, curA, curN);
           }
         } else {
-          // Greedy randomized initialization
           for (let oi = 0; oi < R; oi++) {
             const eIdx = order[oi];
             if (restart > 0 && oi < 3) {
@@ -1547,7 +1626,6 @@ export function generateBalancedSchedule(
           }
         }
 
-        // Coordinate-descent best-response sweeps
         const runSweeps = (maxSweeps: number, useWeights: boolean, skipEmpIdx: number = -1) => {
           const wArr = useWeights ? dayWeights : null;
           for (let sweep = 0; sweep < maxSweeps; sweep++) {
@@ -1561,9 +1639,15 @@ export function generateBalancedSchedule(
               const newP = solveBestPath(dags[eIdx], curM, curA, curN, wArr, null, tier, eIdx);
               addPath(newP, 1, curM, curA, curN);
               const afterEval = evalCovWeighted(curM, curA, curN, wArr, tier);
+              const beforeExtraPen =
+                calcPathEdgePen(dags[eIdx], oldP) * 4 +
+                calcCsrPathRest4Count(dags[eIdx], oldP, daysCount) * 12;
+              const afterExtraPen =
+                calcPathEdgePen(dags[eIdx], newP) * 4 +
+                calcCsrPathRest4Count(dags[eIdx], newP, daysCount) * 12;
               if (eIdx === prefEmpIdx) {
-                const beforeObj = beforeEval.weightedTotal + evalPathPrefBonus(oldP);
-                const afterObj = afterEval.weightedTotal + evalPathPrefBonus(newP);
+                const beforeObj = beforeEval.weightedTotal + evalPathPrefBonus(oldP) + beforeExtraPen;
+                const afterObj = afterEval.weightedTotal + evalPathPrefBonus(newP) + afterExtraPen;
                 if (afterEval.hard < beforeEval.hard || (afterEval.hard === beforeEval.hard && afterObj < beforeObj)) {
                   paths[eIdx] = newP;
                   changed = true;
@@ -1574,12 +1658,12 @@ export function generateBalancedSchedule(
                   paths[eIdx] = newP;
                 }
               } else {
-                const before = beforeEval.weightedTotal;
-                const after = afterEval.weightedTotal;
-                if (after < before) {
+                const beforeObj = beforeEval.weightedTotal + beforeExtraPen;
+                const afterObj = afterEval.weightedTotal + afterExtraPen;
+                if (afterEval.hard < beforeEval.hard || (afterEval.hard === beforeEval.hard && afterObj < beforeObj)) {
                   paths[eIdx] = newP;
                   changed = true;
-                } else if (after > before) {
+                } else if (afterEval.hard > beforeEval.hard || (afterEval.hard === beforeEval.hard && afterObj > beforeObj)) {
                   addPath(newP, -1, curM, curA, curN);
                   addPath(oldP, 1, curM, curA, curN);
                 } else {
@@ -1597,7 +1681,6 @@ export function generateBalancedSchedule(
           runSweeps(3, false);
         }
 
-        // Multi-employee Ruin-and-Recreate Simulated Annealing + Guided Local Search dayWeights
         let curEval = evalCovWeighted(curM, curA, curN, dayWeights, tier);
         let bestRestartHard = curEval.hard;
         let bestRestartTotal = curEval.total;
@@ -1617,7 +1700,6 @@ export function generateBalancedSchedule(
             }
             if (badDays.length === 0) break;
 
-            // Guided Local Search: boost weights on stubborn bad days every 35 steps
             if (step > 0 && step % 35 === 0) {
               for (const bd of badDays) {
                 dayWeights[bd] = Math.min(8, dayWeights[bd] + 0.5);
@@ -1719,10 +1801,12 @@ export function generateBalancedSchedule(
         } else {
           runSweeps(2, false);
         }
-        if (prefEmpIdx !== -1 && evalCovWeighted(curM, curA, curN, null, tier).hard === 0) {
-          polishAlignmentPairs(dags, paths, curM, curA, curN, tier);
-          if (isDeepAlign && tier > 0) {
-            minimizeRelaxationsForColleagues(dags, paths, curM, curA, curN, tier);
+        if (evalCovWeighted(curM, curA, curN, null, tier).hard === 0) {
+          if (prefEmpIdx !== -1) {
+            polishAlignmentPairs(dags, paths, curM, curA, curN, tier);
+          }
+          if (prefEmpIdx === -1 || isDeepAlign || !isStrictAlign) {
+            polishColleaguesPostFeas(dags, paths, curM, curA, curN, tier, tierDeadlineMs);
           }
         }
 
@@ -1749,11 +1833,24 @@ export function generateBalancedSchedule(
         if (testReport.isFullyCompliant) {
           compliantRestarts++;
           const candMatches = prefEmpIdx !== -1 ? countMatchedDays(candidateRows) : 0;
+          const candRest4 = countRowsRest4Blocks(
+            candidateRows,
+            rotatingEmployees,
+            dateColumns,
+            roster,
+            targetYear,
+            targetMonth
+          );
+          const relaxWeight = candRelax.reduce((acc, r) => {
+            if (r.rule === 'COVERAGE_GAP') return acc + 900;
+            if (r.rule === 'NIGHT_OVER_2') return acc + 650;
+            return acc + 400; // SHORT_BLOCK_3
+          }, 0);
           const wScore = isDeepAlign
-            ? -candMatches * 1000000 + candRelax.length * 1000 + (curHandoffSafe ? 0 : 100)
+            ? -candMatches * 1000000 + candRelax.length * 1000 + (curHandoffSafe ? 0 : 100) + candRest4 * 2
             : isStrictAlign
-              ? -candMatches * 100000 + (curHandoffSafe ? 0 : 10000) + candRelax.length * 10
-              : (curHandoffSafe ? 0 : 10000) + candRelax.length * 10 - candMatches * 100;
+              ? -candMatches * 100000 + (curHandoffSafe ? 0 : 10000) + candRelax.length * 100 + candRest4 * 2
+              : (curHandoffSafe ? 0 : 100000) + relaxWeight + candRest4 * 12;
           if (!tierBestWinner || wScore < tierBestWinner.score) {
             tierBestMatches = candMatches;
             tierBestRelaxCount = candRelax.length;
@@ -1767,8 +1864,8 @@ export function generateBalancedSchedule(
             };
             if (
               curHandoffSafe &&
-              (prefEmpIdx === -1 ||
-                (!isStrictAlign && compliantRestarts >= 3) ||
+              ((prefEmpIdx === -1 && (tierBestRelaxCount === 0 || compliantRestarts >= 4)) ||
+                (prefEmpIdx !== -1 && !isStrictAlign && compliantRestarts >= 3) ||
                 (isDeepAlign && tierBestMatches >= tierDagMaxMatches && tierBestRelaxCount === 0) ||
                 (!isDeepAlign && isStrictAlign && tierBestMatches >= tierDagMaxMatches))
             ) {
@@ -1783,6 +1880,32 @@ export function generateBalancedSchedule(
       }
 
       if (tierBestWinner) {
+        let outTier: ComplianceTier = tier;
+        let outRelax = tierBestWinner.relaxations;
+        let outRep = tierBestWinner.report;
+        const actualMaxTier = Math.max(
+          minTier,
+          outRelax.reduce((mx, r) => Math.max(mx, r.tier), 0)
+        ) as ComplianceTier;
+        if (actualMaxTier < outTier) {
+          const promRelax: RelaxationRecord[] = [];
+          const promRep = validateScheduleCompliance(
+            tierBestWinner.rows,
+            dateColumns,
+            roster,
+            targetYear,
+            targetMonth,
+            targetWorkingDays,
+            options.excludedEmployees ?? [],
+            { tier: actualMaxTier, relaxations: promRelax }
+          );
+          if (promRep.isFullyCompliant) {
+            outTier = actualMaxTier;
+            outRelax = promRelax;
+            outRep = promRep;
+          }
+        }
+
         const tierResult: GeneratedScheduleResult = {
           month: targetMonth,
           year: targetYear,
@@ -1790,18 +1913,20 @@ export function generateBalancedSchedule(
           targetWorkingDays,
           dateColumns,
           rows: tierBestWinner.rows,
-          validation: tierBestWinner.report,
+          validation: outRep,
           seed: tierBestWinner.seed,
           excludedEmployees: options.excludedEmployees ?? [],
-          tier,
-          relaxations: tierBestWinner.relaxations,
+          tier: outTier,
+          relaxations: outRelax,
           needsManualReview: false,
           elapsedMs: Math.round(performance.now() - startTimeMs),
           maxAlignedDays: prefEmpIdx !== -1 ? maxPossibleDagMatches : undefined
         };
-        if (prefEmpIdx === -1) return tierResult;
+        if (prefEmpIdx === -1) {
+          return tierResult;
+        }
         const tierMatches = countMatchedDays(tierBestWinner.rows);
-        const tierRelaxCount = tierBestWinner.relaxations.length;
+        const tierRelaxCount = outRelax.length;
         if (isStrictAlign) {
           const isBetterStrict = isDeepAlign
             ? !bestStrictWinner ||
@@ -1809,23 +1934,23 @@ export function generateBalancedSchedule(
               (tierMatches === bestStrictWinner.matches && tierRelaxCount < bestStrictWinner.relaxCount) ||
               (tierMatches === bestStrictWinner.matches &&
                 tierRelaxCount === bestStrictWinner.relaxCount &&
-                tier < bestStrictWinner.tier)
+                outTier < bestStrictWinner.tier)
             : !bestStrictWinner ||
               tierMatches > bestStrictWinner.matches ||
-              (tierMatches === bestStrictWinner.matches && tier < bestStrictWinner.tier);
+              (tierMatches === bestStrictWinner.matches && outTier < bestStrictWinner.tier);
           if (isBetterStrict) {
             bestStrictWinner = {
               result:
-                tier > 0
+                outTier > 0
                   ? {
                       ...tierResult,
                       alignmentNote: isDeepAlign
-                        ? `Deep Align (Tier ${tier} · ${tierRelaxCount} relaxation${tierRelaxCount === 1 ? '' : 's'})`
-                        : `Strict Tier ${tier} alignment (${tierMatches} matched days)`
+                        ? `Deep Align (Tier ${outTier} · ${tierRelaxCount} relaxation${tierRelaxCount === 1 ? '' : 's'})`
+                        : `Strict Tier ${outTier} alignment (${tierMatches} matched days)`
                     }
                   : tierResult,
               matches: tierMatches,
-              tier,
+              tier: outTier,
               relaxCount: tierRelaxCount
             };
           }
@@ -1847,7 +1972,7 @@ export function generateBalancedSchedule(
           if (gain >= 3) {
             return {
               ...tierResult,
-              alignmentNote: `1-day non-Night rest alignment (+${gain} matched days vs strict Tier 0)`
+              alignmentNote: `Rare-3 alignment (+${gain} matched days vs strict Tier 0)`
             };
           }
           return strictTier0Winner.result;
@@ -1911,10 +2036,97 @@ export function generateBalancedSchedule(
     if (strictTier0Winner) {
       return strictTier0Winner.result;
     }
+
+    // Emergency diagnostic pass (ONLY when minRest=2 failed across all active tiers):
+    // Try allowing minNonNightRest=1 with heavy penalty (250) so that if a month is infeasible without
+    // a 1-day rest, we return needsManualReview=true and pinpoint the exact forced day(s)/employee(s).
+    if (!skipStage3ForCeiling) {
+      const emergDags = stage3EmpData.map(({ sanitizedHist, adjLeaveBefore, histRestHasLeave }) =>
+        buildEmpDag(sanitizedHist, 1, 1, adjLeaveBefore, 2, histRestHasLeave)
+      );
+      if (emergDags.every((g) => g.feasible)) {
+        const emergTier: ComplianceTier = maxTier;
+        const emergMasks = buildDayActMasks(emergDags);
+        const emergEndMs = performance.now() + 450;
+        for (let r = 0; r < 3 && performance.now() < emergEndMs; r++) {
+          const curM = new Int32Array(daysCount);
+          const curA = new Int32Array(daysCount);
+          const curN = new Int32Array(daysCount);
+          const paths: number[][] = new Array(R);
+          const order = Array.from({ length: R }, (_, i) => i);
+          shuffleStage3(order);
+          for (let oi = 0; oi < R; oi++) {
+            const eIdx = order[oi];
+            for (let k = 0; k < noise.length; k++) noise[k] = nextRand() * (oi < 3 ? 180 : 10);
+            paths[eIdx] = solveBestPath(emergDags[eIdx], curM, curA, curN, null, noise, emergTier, eIdx, true);
+            addPath(paths[eIdx], 1, curM, curA, curN);
+          }
+          dayWeights.fill(1);
+          let curEv = evalCovWeighted(curM, curA, curN, dayWeights, emergTier);
+          let bestH = curEv.hard;
+          let bestP = paths.map((p) => p);
+          let temp = 1400;
+          for (let step = 0; step < 900 && bestH > 0; step++) {
+            if ((step & 15) === 0 && performance.now() >= emergEndMs) break;
+            const badDays: number[] = [];
+            for (let d = 0; d < daysCount; d++) {
+              if (!isCoverageFeasibleForTier(curM[d], curA[d] + fixedAfternoonCoverage[d], curN[d], emergTier)) {
+                badDays.push(d);
+              }
+            }
+            if (badDays.length === 0) break;
+            if (step > 0 && step % 35 === 0) {
+              for (const bd of badDays) dayWeights[bd] = Math.min(8, dayWeights[bd] + 0.5);
+              curEv = evalCovWeighted(curM, curA, curN, dayWeights, emergTier);
+            }
+            const focusDay = badDays[Math.floor(nextRand() * badDays.length)];
+            const ruinGroup = selectStage3RuinGroup(focusDay, Math.min(R, 3), curM, curA, curN, paths, emergMasks, emergTier);
+            const saved = ruinGroup.map((idx) => paths[idx]);
+            for (const idx of ruinGroup) addPath(paths[idx], -1, curM, curA, curN);
+            const amp = Math.min(300, temp * 0.3);
+            for (const idx of ruinGroup) {
+              for (let nk = 0; nk < noise.length; nk++) noise[nk] = nextRand() * amp;
+              paths[idx] = solveBestPath(emergDags[idx], curM, curA, curN, dayWeights, noise, emergTier, idx);
+              addPath(paths[idx], 1, curM, curA, curN);
+            }
+            const nxtEv = evalCovWeighted(curM, curA, curN, dayWeights, emergTier);
+            if (nxtEv.hard < bestH || nxtEv.weightedTotal <= curEv.weightedTotal || nextRand() < Math.exp(-(nxtEv.weightedTotal - curEv.weightedTotal) / Math.max(1, temp))) {
+              curEv = nxtEv;
+              if (curEv.hard < bestH) {
+                bestH = curEv.hard;
+                bestP = paths.map((p) => p);
+              }
+            } else {
+              for (let gi = 0; gi < ruinGroup.length; gi++) {
+                addPath(paths[ruinGroup[gi]], -1, curM, curA, curN);
+                paths[ruinGroup[gi]] = saved[gi];
+                addPath(saved[gi], 1, curM, curA, curN);
+              }
+            }
+            temp *= 0.994;
+          }
+          curM.fill(0);
+          curA.fill(0);
+          curN.fill(0);
+          for (let idx = 0; idx < R; idx++) addPath(bestP[idx], 1, curM, curA, curN);
+          if (bestH === 0) {
+            polishColleaguesPostFeas(emergDags, bestP, curM, curA, curN, emergTier, emergEndMs);
+          }
+          const emergRows = buildRowsFromPaths(bestP);
+          fallbackAttempts.push({
+            rows: emergRows,
+            seed: seed + 900 + r,
+            handoffSafe: isMonthEndHandoffSafe(emergRows)
+          });
+          if (bestH === 0) break;
+        }
+      }
+    }
   }
 
   // No active tier achieved totalViolations === 0 (or Stage 3 skipped):
-  // pick best attempt prioritizing 0 hard H1-H8 violations, then lowest totalViolations at maxTier.
+  // pick best attempt prioritizing 0 catastrophic H1-H8 violations (norm/streak/post-Night/coverage),
+  // isolating any unavoidable 1-day rest for manual review.
   let chosenFallback: FallbackAttempt | null = null;
   let chosenScore = Infinity;
   for (const att of fallbackAttempts) {
@@ -1940,9 +2152,11 @@ export function generateBalancedSchedule(
           options.excludedEmployees ?? [],
           { tier: maxTier }
         );
+    const forced1dRestCount = hardRep.warnings.filter((w) => w.includes('has 1-day OFF rest')).length;
+    const postNightHard = Math.max(0, hardRep.nightRestViolationCount - forced1dRestCount);
     const hardLegal =
       hardRep.streakViolationCount +
-      hardRep.nightRestViolationCount +
+      postNightHard +
       hardRep.excessiveRestViolationCount +
       hardRep.mixedBlockViolationCount +
       hardRep.workDaysMismatchCount +
@@ -1950,7 +2164,8 @@ export function generateBalancedSchedule(
     const covTier3 = hardRep.understaffedDaysCount + hardRep.nightOverstaffedDaysCount;
     const sc =
       hardLegal * 1e9 +
-      covTier3 * 1e5 +
+      covTier3 * 1e6 +
+      forced1dRestCount * 1e4 +
       maxRep.totalViolations * 100 +
       (att.handoffSafe ? 0 : 1);
     if (!chosenFallback || sc < chosenScore) {

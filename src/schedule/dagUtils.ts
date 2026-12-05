@@ -1,9 +1,24 @@
-export function encodeStage3DagState(w: number, sh: number, ml: number, sb: number): number {
-  return ((w * 4 + sh) * 13 + ml) * 2 + sb;
+export function encodeStage3DagState(
+  w: number,
+  sh: number,
+  ml: number,
+  s3: number,
+  r4: number,
+  s3Stride: number = 2,
+  r4Stride: number = 3
+): number {
+  return (((w * 4 + sh) * 14 + ml) * s3Stride + s3) * r4Stride + r4;
 }
 
-export function encodeGenDagState(w: number, sh: number, ml: number, offS: number, sb: number): number {
-  return (((w * 4 + sh) * 13 + ml) * 4 + offS) * 2 + sb;
+export function encodeGenDagState(
+  w: number,
+  sh: number,
+  ml: number,
+  offS: number,
+  r4: number,
+  sb: number
+): number {
+  return ((((w * 4 + sh) * 13 + ml) * 5 + offS) * 3 + r4) * 2 + sb;
 }
 
 export function canDoShift(dayActMasks: Uint8Array[], eIdx: number, d: number, act: number): boolean {
