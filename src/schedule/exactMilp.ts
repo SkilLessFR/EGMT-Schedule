@@ -41,13 +41,15 @@ export interface ExactMilpContext {
   hasPrePlannedLeaves: boolean;
   maxShort3PerEmp: number;
   maxRest4PerEmp: number;
-  /** DAGs built at the loosest "DAG-level" config (Tier 1: short3 <= 1, rest4 <= 2). */
+  /** DAGs built at the loosest non-emergency "DAG-level" config (Tier 1: short3 <= 1, rest4 <= 2). */
   getDags(): EmpDag[];
+  /** Optional Tier 5 emergency DAGs (allowEmergencyRotation = true), used only if Tier 1..3 is infeasible. */
+  getEmergencyDags?(): EmpDag[];
   fixedA: number[];
   /** Optional linear Phase-2 edge cost (e.g. 3-month Night & Weekend equity). */
   extraEdgeCost?: (emp: number, day: number, act: number) => number;
-  /** Builds rows, validates (tier 3), tightens the tier label, evaluates. Null if not compliant. */
-  evaluatePaths(paths: number[][]): HardThinkingBest | null;
+  /** Builds rows, validates (tier 3 or 5), tightens the tier label, evaluates. Null if not compliant. */
+  evaluatePaths(paths: number[][], usedEmergency?: boolean): HardThinkingBest | null;
   getBest(): HardThinkingBest | null;
   setBest(b: HardThinkingBest): void;
   isBetter(a: HardThinkingBest, b: HardThinkingBest, mode: MilpWeightMode): boolean;
@@ -72,11 +74,19 @@ export async function runExactMilpStep(
     elapsedMs: elapsed()
   });
 
-  if (ctx.hasPrePlannedLeaves) return skip('Pre-planned leaves use the leave-aware path');
   if (ctx.rotCount < 1) return skip('No rotating employees');
 
-  const dags = ctx.getDags();
-  if (dags.length === 0 || dags.some((g) => !g.feasible)) return skip('An employee DAG is infeasible');
+  let dags = ctx.getDags();
+  let usedEmergency = false;
+  if (dags.length === 0 || dags.some((g) => !g.feasible)) {
+    if (ctx.getEmergencyDags) {
+      dags = ctx.getEmergencyDags();
+      usedEmergency = true;
+    }
+    if (dags.length === 0 || dags.some((g) => !g.feasible)) {
+      return skip('An employee DAG is infeasible');
+    }
+  }
 
   const weights = deriveMilpWeights(
     mode,
@@ -87,7 +97,7 @@ export async function runExactMilpStep(
   );
 
   // ---- Phase 1: minimise relaxations (+ rest4 tie-breaker) ----
-  const b1 = buildRosterLp({
+  let b1 = buildRosterLp({
     dags,
     daysCount: ctx.daysCount,
     fixedA: ctx.fixedA,
@@ -95,7 +105,7 @@ export async function runExactMilpStep(
     phase: 1
   });
 
-  if (b1.varCount > 32000) {
+  if (b1.varCount > 45000) {
     return skip(`DAG network too large (${b1.varCount} vars); using heuristic search`);
   }
 
@@ -120,6 +130,48 @@ export async function runExactMilpStep(
     if (!r1.ok) {
       return { status: 'failed', reason: r1.error, improved: false, best: ctx.getBest(), elapsedMs: elapsed() };
     }
+
+    // If Tiers 0..3 are infeasible (e.g. pre-planned H8/ABS leaves make N>=2 impossible without Tier 5),
+    // escalate to Tier 5 Emergency DAGs in the same Web Worker.
+    if (
+      !usedEmergency &&
+      (r1.status === 'Infeasible' || r1.status === 'Primal infeasible or unbounded') &&
+      ctx.getEmergencyDags
+    ) {
+      const emDags = ctx.getEmergencyDags();
+      if (emDags.length > 0 && emDags.every((g) => g.feasible)) {
+        const bEm = buildRosterLp({
+          dags: emDags,
+          daysCount: ctx.daysCount,
+          fixedA: ctx.fixedA,
+          weights,
+          phase: 1
+        });
+        if (bEm.varCount <= 22000) {
+          dags = emDags;
+          b1 = bEm;
+          usedEmergency = true;
+          try {
+            r1 = await workerSession.solve({ lp: b1.lp, timeLimitSec: opts.timeLimitSec ?? 25, mipRelGap: 0 });
+          } catch (err) {
+            if (isAbort(err)) {
+              return { status: 'aborted', improved: false, best: ctx.getBest(), elapsedMs: elapsed() };
+            }
+            return {
+              status: 'failed',
+              reason: err instanceof Error ? err.message : String(err),
+              improved: false,
+              best: ctx.getBest(),
+              elapsedMs: elapsed()
+            };
+          }
+          if (!r1.ok) {
+            return { status: 'failed', reason: r1.error, improved: false, best: ctx.getBest(), elapsedMs: elapsed() };
+          }
+        }
+      }
+    }
+
     if (r1.status === 'Infeasible' || r1.status === 'Primal infeasible or unbounded') {
       return { status: 'infeasible', improved: false, best: ctx.getBest(), elapsedMs: elapsed() };
     }
@@ -162,7 +214,7 @@ export async function runExactMilpStep(
       }
     }
 
-    const cand = ctx.evaluatePaths(paths);
+    const cand = ctx.evaluatePaths(paths, usedEmergency);
     if (!cand) {
       return {
         status: 'failed',

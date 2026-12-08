@@ -27,6 +27,7 @@ import {
   generateBalancedSchedule,
   createDeepAlignmentSession,
   createHardThinkingSession,
+  runHardThinkingIterationsInWorker,
   validateScheduleCompliance,
   calculateAbsReadjustments,
   exportRosterToExcelFile,
@@ -893,31 +894,71 @@ export default function ScheduleBuilderTab({
       exactNote = 'exact: unavailable';
     }
 
-    // Step 2: heuristic fallback loop, only if the exact step did not prove optimality.
-    let completedIterations = 0;
-    if (!exactProven && !hardThinkAbortRef.current) {
+    // Step 2: heuristic fallback loop inside a dedicated Web Worker (zero main-thread blocking),
+    // only if the exact MILP step did not already prove optimality.
+    if (!exactProven && !hardThinkAbortRef.current && !ctl.signal.aborted) {
       setHardThinkNote(`Hard Thinking (0 / ${totalIterations}) · ${exactNote}`);
-      for (let idx = 0; idx < totalIterations; idx++) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 16));
-        if (hardThinkAbortRef.current) break;
-
-        const step = session.runIteration(idx);
-        completedIterations = idx + 1;
-
-        if (step.improved && step.best) {
-          setScheduleData(step.best.result);
-          setCurrentSeed(step.best.result.seed);
+      const workerSeedSchedule = session.getBest()?.result ?? (
+        scheduleData && !isHistorical && scheduleData.year === y && scheduleData.month === m
+          ? scheduleData
+          : null
+      );
+      try {
+        const workerRes = await runHardThinkingIterationsInWorker({
+          roster: effectiveRoster,
+          targetYear: y,
+          targetMonth: m,
+          options: {
+            seed: baseSeed,
+            targetWorkingDays: norm,
+            excludedEmployees: excl,
+            preferredEmployeeSchedule: preferredSpec
+          },
+          seedBest: workerSeedSchedule,
+          totalIterations,
+          signal: ctl.signal,
+          onStep: (doneCount, step) => {
+            if (step.improved && step.best) {
+              session.seedBest(step.best.result);
+              setScheduleData(step.best.result);
+              setCurrentSeed(step.best.result.seed);
+            }
+            if (step.best) {
+              const b = step.best;
+              const statusTag = b.compliant
+                ? `Tier ${b.tier}`
+                : `${b.hardViolationCount} violation${b.hardViolationCount === 1 ? '' : 's'}`;
+              setHardThinkNote(
+                `Hard Thinking (${doneCount} / ${totalIterations}) · Best: ${statusTag} · ${b.relaxCount} relaxation${b.relaxCount === 1 ? '' : 's'} · ${b.rest4Count}×4d rest · ${exactNote}`
+              );
+            }
+          }
+        });
+        if (workerRes.finalBest) {
+          session.seedBest(workerRes.finalBest.result);
         }
-        if (step.best) {
-          const b = step.best;
-          const statusTag = b.compliant
-            ? `Tier ${b.tier}`
-            : `${b.hardViolationCount} violation${b.hardViolationCount === 1 ? '' : 's'}`;
-          setHardThinkNote(
-            `Hard Thinking (${completedIterations} / ${totalIterations}) · Best: ${statusTag} · ${b.relaxCount} relaxation${b.relaxCount === 1 ? '' : 's'} · ${b.rest4Count}×4d rest · ${exactNote}`
-          );
+      } catch {
+        // Fallback to chunked main-thread loop only if Web Workers are unavailable
+        for (let idx = 0; idx < totalIterations; idx++) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 16));
+          if (hardThinkAbortRef.current || ctl.signal.aborted) break;
+          const step = session.runIteration(idx);
+          const doneCount = idx + 1;
+          if (step.improved && step.best) {
+            setScheduleData(step.best.result);
+            setCurrentSeed(step.best.result.seed);
+          }
+          if (step.best) {
+            const b = step.best;
+            const statusTag = b.compliant
+              ? `Tier ${b.tier}`
+              : `${b.hardViolationCount} violation${b.hardViolationCount === 1 ? '' : 's'}`;
+            setHardThinkNote(
+              `Hard Thinking (${doneCount} / ${totalIterations}) · Best: ${statusTag} · ${b.relaxCount} relaxation${b.relaxCount === 1 ? '' : 's'} · ${b.rest4Count}×4d rest · ${exactNote}`
+            );
+          }
+          if (step.isProvenOptimal) break;
         }
-        if (step.isProvenOptimal) break;
       }
     }
 

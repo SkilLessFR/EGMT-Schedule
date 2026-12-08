@@ -27,6 +27,7 @@ import {
   ACT_SHIFT,
   shToIdx,
   buildStage3EmpDag,
+  buildLeaveAwareEmpDag,
   createCsrDpBuffers,
   solveCsrDagPath,
   calcCsrPathShort3Count,
@@ -182,8 +183,13 @@ export function createHardThinkingSession(
     const dow = date.getDay();
     const isOff =
       dow === 0 || dow === 6 || ROMANIAN_HOLIDAYS.has(isoDate) || FIXED_STAFF_EXEMPT_OFF_DATES.has(isoDate);
-    if (isOff || fixedWeekdayMAEmployees.length === 0) return 0;
-    return getIsoWeekNumber(date) % 2 === 0 ? fixedWeekdayMAEmployees.length : 0;
+    if (isOff || fixedWeekdayMAEmployees.length === 0 || getIsoWeekNumber(date) % 2 !== 0) return 0;
+    let count = 0;
+    for (const emp of fixedWeekdayMAEmployees) {
+      const code = shiftKey(roster?.rows?.[emp]?.[isoDate] ?? '');
+      if (!LEAVE_PRESERVE_CODES.has(code)) count++;
+    }
+    return count;
   });
 
   const dayWeight = dateColumns.map(({ date, isoDate }) => {
@@ -215,7 +221,7 @@ export function createHardThinkingSession(
     }
   }
 
-  // Precompute rotating history data & lazy per-tier CSR DAGs for LNS polishing
+  // Precompute rotating history data & lazy per-tier CSR DAGs for MILP + LNS polishing
   const empHistData = rotatingEmployees.map((emp) => {
     const rawHist = roster ? extractRawHistoryTail(roster, emp, targetYear, targetMonth, 14) : [];
     const activeBlockLen = getActiveTailBlock(rawHist).length;
@@ -234,24 +240,61 @@ export function createHardThinkingSession(
     }
     const histRestHasLeave = rawHist.slice(restTailStart).some((s) => DAG_LEAVE_CODES.has(s));
     const sanitizedHist = rawHist.map((s) => (DAG_LEAVE_CODES.has(s) ? 'OFF' : s));
-    return { sanitizedHist, adjLeaveBefore, histRestHasLeave };
+    const empRow = roster?.rows?.[emp];
+    const leaveCodes = dateColumns.map(({ isoDate }) => {
+      const c = shiftKey(empRow?.[isoDate] ?? '');
+      return LEAVE_PRESERVE_CODES.has(c) ? c : null;
+    });
+    const leaveMask = leaveCodes.map(Boolean);
+    const hasEmpLeave = leaveMask.some(Boolean);
+    return { rawHist, sanitizedHist, adjLeaveBefore, histRestHasLeave, leaveCodes, leaveMask, hasEmpLeave };
   });
+
+  // Restrict Tier 5 emergency block starts to constrained windows (first 6 days or near team leaves)
+  // so the Tier 5 MILP stays compact (~16k-20k vars instead of 54k) and solves in a few seconds.
+  const emergencyDayMask: boolean[] = Array.from({ length: daysCount }, (_, d) => d <= 5);
+  for (const eData of empHistData) {
+    for (let d = 0; d < daysCount; d++) {
+      if (eData.leaveMask[d]) {
+        for (let k = Math.max(0, d - 4); k <= Math.min(daysCount - 1, d + 2); k++) {
+          emergencyDayMask[k] = true;
+        }
+      }
+    }
+  }
 
   const dagsByTier: Partial<Record<ComplianceTier, EmpDag[]>> = {};
   const getDagsForTier = (tier: ComplianceTier): EmpDag[] => {
     if (!dagsByTier[tier]) {
       const cfg = getTierConfig(tier);
-      dagsByTier[tier] = empHistData.map(({ sanitizedHist, adjLeaveBefore, histRestHasLeave }) =>
-        buildStage3EmpDag(
-          sanitizedHist,
-          daysCount,
-          targetWorkingDays,
-          cfg.minRest,
-          cfg.maxShortBlock3PerEmp,
-          adjLeaveBefore,
-          cfg.maxRest4PerEmp,
-          histRestHasLeave
-        )
+      const emRot = !!cfg.allowEmergencyRotation;
+      const emMask = emRot ? emergencyDayMask : undefined;
+      dagsByTier[tier] = empHistData.map(
+        ({ rawHist, sanitizedHist, adjLeaveBefore, histRestHasLeave, leaveMask, hasEmpLeave }) =>
+          hasEmpLeave
+            ? buildLeaveAwareEmpDag(
+                rawHist,
+                daysCount,
+                targetWorkingDays,
+                cfg.minRest,
+                cfg.maxShortBlock3PerEmp,
+                cfg.maxRest4PerEmp,
+                leaveMask,
+                emRot,
+                emMask
+              )
+            : buildStage3EmpDag(
+                sanitizedHist,
+                daysCount,
+                targetWorkingDays,
+                cfg.minRest,
+                cfg.maxShortBlock3PerEmp,
+                adjLeaveBefore,
+                cfg.maxRest4PerEmp,
+                histRestHasLeave,
+                emRot,
+                emMask
+              )
       );
     }
     return dagsByTier[tier]!;
@@ -367,23 +410,34 @@ export function createHardThinkingSession(
     }
     for (const emp of fixedMidEmployees) {
       for (const { date, isoDate } of dateColumns) {
-        candidateRows[emp][isoDate] = isFixedStaffOffDate(date, isoDate) ? 'OFF' : 'MID';
+        const lv = shiftKey(roster?.rows?.[emp]?.[isoDate] ?? '');
+        if (LEAVE_PRESERVE_CODES.has(lv)) {
+          candidateRows[emp][isoDate] = lv;
+        } else {
+          candidateRows[emp][isoDate] = isFixedStaffOffDate(date, isoDate) ? 'OFF' : 'MID';
+        }
       }
     }
     for (const emp of fixedWeekdayMAEmployees) {
       for (const { date, isoDate } of dateColumns) {
-        candidateRows[emp][isoDate] = isFixedStaffOffDate(date, isoDate)
-          ? 'OFF'
-          : getIsoWeekNumber(date) % 2 === 1
-            ? 'M'
-            : 'A';
+        const lv = shiftKey(roster?.rows?.[emp]?.[isoDate] ?? '');
+        if (LEAVE_PRESERVE_CODES.has(lv)) {
+          candidateRows[emp][isoDate] = lv;
+        } else {
+          candidateRows[emp][isoDate] = isFixedStaffOffDate(date, isoDate)
+            ? 'OFF'
+            : getIsoWeekNumber(date) % 2 === 1
+              ? 'M'
+              : 'A';
+        }
       }
     }
     for (let eIdx = 0; eIdx < R; eIdx++) {
       const emp = rotatingEmployees[eIdx];
       const path = paths[eIdx];
+      const lvCodes = empHistData[eIdx].leaveCodes;
       for (let d = 0; d < daysCount; d++) {
-        candidateRows[emp][dateColumns[d].isoDate] = ACT_SHIFT[path[d]];
+        candidateRows[emp][dateColumns[d].isoDate] = lvCodes[d] ?? ACT_SHIFT[path[d]];
       }
     }
     return candidateRows;
@@ -719,6 +773,7 @@ export function createHardThinkingSession(
           maxShort3PerEmp: cfg1.maxShortBlock3PerEmp,
           maxRest4PerEmp: cfg1.maxRest4PerEmp,
           getDags: () => getDagsForTier(1),
+          getEmergencyDags: () => getDagsForTier(5),
           fixedA: fixedAfternoonCoverage,
           extraEdgeCost: (emp, day, act) => {
             let c = 0;
@@ -726,7 +781,8 @@ export function createHardThinkingSession(
             if (dayWeight[day] > 1 && act !== 3) c += priorWeekendCounts[emp] - minPriorW;
             return c;
           },
-          evaluatePaths: (paths) => {
+          evaluatePaths: (paths, usedEmergency) => {
+            const evalTierCap: ComplianceTier = usedEmergency ? 5 : 3;
             const rows = buildRowsFromPaths(paths);
             const rel: RelaxationRecord[] = [];
             const rep = validateScheduleCompliance(
@@ -737,13 +793,13 @@ export function createHardThinkingSession(
               targetMonth,
               targetWorkingDays,
               excludedEmployees,
-              { tier: 3, relaxations: rel }
+              { tier: evalTierCap, relaxations: rel }
             );
             if (!rep.isFullyCompliant) return null;
             const tier = rel.reduce((mx, r) => Math.max(mx, r.tier), 0) as ComplianceTier;
             let finalRel = rel;
             let finalRep = rep;
-            if (tier < 3) {
+            if (tier < evalTierCap) {
               const rel2: RelaxationRecord[] = [];
               const rep2 = validateScheduleCompliance(
                 rows,

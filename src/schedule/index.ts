@@ -24,6 +24,11 @@ export {
   type HardThinkingBest
 } from './hardThinking';
 export {
+  runHardThinkingIterationsInWorker,
+  type RunHardThinkingWorkerParams,
+  type RunHardThinkingWorkerResult
+} from './hardThinkingClient';
+export {
   runExactMilpStep,
   type ExactMilpOptions,
   type ExactMilpResult,

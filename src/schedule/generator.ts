@@ -161,7 +161,8 @@ export function generateBalancedSchedule(
       options.preferredEmployeeSchedule,
       options.alignmentMode,
       options.excludedEmployees ?? [],
-      !!options.allowEmergencyTier
+      !!options.allowEmergencyTier,
+      options.timeBudgetMs ?? 1500
     );
 
     const finalRows: Record<string, Record<string, string>> = {};

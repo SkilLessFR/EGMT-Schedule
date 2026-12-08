@@ -89,7 +89,8 @@ function calculateAbsReadjustmentsCore(
   variantSeed: number = 0,
   preferredEmployeeSchedule?: { employee: string; shifts: Record<string, string> },
   alignmentMode: 'normal' | 'strict' | 'deep' = 'normal',
-  allowEmergencyTier: boolean = false
+  allowEmergencyTier: boolean = false,
+  timeBudgetMs?: number
 ): ReadjustmentProposal {
   // Deep clone helper
   const cloneRows = (src: Record<string, Record<string, string>>) => {
@@ -749,8 +750,8 @@ function calculateAbsReadjustmentsCore(
   // ---------------------------------------------------------------------------
   if (currentValidation.totalViolations > 0 && rotatingEmployees.length > 0) {
     const s5StartMs = performance.now();
-    const s5BudgetMs = allowEmergencyTier ? 5500 : 4500;
-    let s5DeadlineMs = s5StartMs + s5BudgetMs - 100;
+    const s5BudgetMs = timeBudgetMs ?? (allowEmergencyTier ? 5500 : 4500);
+    let s5DeadlineMs = s5StartMs + Math.max(200, s5BudgetMs - 100);
     const absTiers: ComplianceTier[] = allowEmergencyTier ? [0, 1, 2, 3, 5] : [0, 1, 2, 3];
     const daysCount = dateColumns.length;
     const isFreshBlankSeed = isBlankSeedRows(rows, rotatingEmployees, dateColumns);
@@ -789,43 +790,73 @@ function calculateAbsReadjustmentsCore(
       empHistories[emp] = extractRawHistoryTail(priorRoster, emp, targetYear, targetMonth, 6);
     }
 
-    interface GenEdge {
-      act: number; // 0:A, 1:M, 2:N, 3:OFF(or Tir M/OFF/ABS/H8), 4:ABS, 5:H8/HUP
-      nextNode: number;
-      penA: number;
-      penB: number;
-      softPen: number;
-    }
     interface GenDag {
       emp: string;
       isFixedTir: boolean;
       origCodes: string[];
       origActs: number[];
-      layers: GenEdge[][][];
       feasible: boolean;
       maxNodes: number;
       cAct: Int8Array[];
       cNext: Int32Array[];
+      dayOffsets: Int32Array[];
+      dayActs: Int8Array[];
+      dayNexts: Int32Array[];
+      dayPenA: Float32Array[];
+      dayPenB: Float32Array[];
+      daySoftPens: Float32Array[];
     }
+
+    const emptyGenDag = (emp: string, origCodes: string[], origActs: number[]): GenDag => ({
+      emp,
+      isFixedTir: false,
+      origCodes,
+      origActs,
+      feasible: false,
+      maxNodes: 0,
+      cAct: [],
+      cNext: [],
+      dayOffsets: [],
+      dayActs: [],
+      dayNexts: [],
+      dayPenA: [],
+      dayPenB: [],
+      daySoftPens: []
+    });
 
     const buildTirGenDag = (emp: string): GenDag => {
       const origCodes = dateColumns.map(({ isoDate }) => shiftKey(rows[emp]?.[isoDate] ?? 'OFF'));
       const origActs = origCodes.map((c) => (c === 'A' ? 0 : 3));
-      const layers: GenEdge[][][] = new Array(daysCount);
+      const dayOffsets: Int32Array[] = new Array(daysCount);
+      const dayActs: Int8Array[] = new Array(daysCount);
+      const dayNexts: Int32Array[] = new Array(daysCount);
+      const dayPenA: Float32Array[] = new Array(daysCount);
+      const dayPenB: Float32Array[] = new Array(daysCount);
+      const daySoftPens: Float32Array[] = new Array(daysCount);
       for (let d = 0; d < daysCount; d++) {
         // Lock Tir strictly to origActs[d] to preserve H6 ISO-week M/A parity and leave/off days
-        layers[d] = [[{ act: origActs[d], nextNode: 0, penA: 0, penB: 0, softPen: 0 }]];
+        dayOffsets[d] = new Int32Array([0, 1]);
+        dayActs[d] = new Int8Array([origActs[d]]);
+        dayNexts[d] = new Int32Array([0]);
+        dayPenA[d] = new Float32Array([0]);
+        dayPenB[d] = new Float32Array([0]);
+        daySoftPens[d] = new Float32Array([0]);
       }
       return {
         emp,
         isFixedTir: true,
         origCodes,
         origActs,
-        layers,
         feasible: true,
         maxNodes: 1,
         cAct: Array.from({ length: daysCount }, () => new Int8Array(1)),
-        cNext: Array.from({ length: daysCount }, () => new Int32Array(1))
+        cNext: Array.from({ length: daysCount }, () => new Int32Array(1)),
+        dayOffsets,
+        dayActs,
+        dayNexts,
+        dayPenA,
+        dayPenB,
+        daySoftPens
       };
     };
 
@@ -857,38 +888,46 @@ function calculateAbsReadjustmentsCore(
       const effectiveTarget = Math.max(0, targetWorkingDays - fixedNonWorkDrops);
       const editableDays = origActs.filter((a) => a !== 4 && a !== 5).length;
       if (effectiveTarget > editableDays) {
-        return { emp, isFixedTir: false, origCodes, origActs, layers: [], feasible: false, maxNodes: 0, cAct: [], cNext: [] };
+        return emptyGenDag(emp, origCodes, origActs);
       }
 
-      const dayAllowed: number[][] = new Array(daysCount);
+      const dayAllowedMask = new Uint8Array(daysCount);
       for (let d = 0; d < daysCount; d++) {
         const oa = origActs[d];
         if (oa === 4 || oa === 5) {
-          dayAllowed[d] = [oa];
+          dayAllowedMask[d] = 1 << oa;
         } else if (lockMode === 'globalPre' && d < firstGlobalAbsIdx) {
-          dayAllowed[d] = [oa];
+          dayAllowedMask[d] = 1 << oa;
         } else if (lockMode === 'empPre' && empFirstAbsIdx < Infinity && d < empFirstAbsIdx) {
-          dayAllowed[d] = [oa];
+          dayAllowedMask[d] = 1 << oa;
         } else {
-          dayAllowed[d] = [0, 1, 2, 3];
+          dayAllowedMask[d] = 0b1111; // 0, 1, 2, 3
         }
       }
+      const isAllowed = (d: number, act: number): boolean => (dayAllowedMask[d] & (1 << act)) !== 0;
 
-      const edgePens = (d: number, act: number, restPen: number): { penA: number; penB: number } => {
-        if (act === origActs[d]) return { penA: restPen, penB: restPen * 2 };
+      const calcPenA = (d: number, act: number, restPen: number): number => {
+        if (act === origActs[d]) return restPen;
         const tie = variantSeed > 0 ? (((empIdx * 31 + d * 17 + act * 7 + variantSeed * 13) % 7) * 0.1) : 0;
-        if (isFreshBlankSeed) return { penA: restPen + tie, penB: restPen * 2 + tie };
-        if (d < empFirstAbsIdx && empFirstAbsIdx < Infinity) {
-          return { penA: restPen + 120 + tie, penB: restPen * 2 + 1200 + tie };
-        }
-        if (d < firstGlobalAbsIdx) {
-          return { penA: restPen + 40 + tie, penB: restPen * 2 + 400 + tie };
-        }
-        if (empHasAbsOrH8) {
-          return { penA: restPen + 8 + tie, penB: restPen * 2 + 120 + tie };
-        }
-        return { penA: restPen + 3 + tie, penB: restPen * 2 + 45 + tie };
+        if (isFreshBlankSeed) return restPen + tie;
+        if (d < empFirstAbsIdx && empFirstAbsIdx < Infinity) return restPen + 120 + tie;
+        if (d < firstGlobalAbsIdx) return restPen + 40 + tie;
+        if (empHasAbsOrH8) return restPen + 8 + tie;
+        return restPen + 3 + tie;
       };
+      const calcPenB = (d: number, act: number, restPen: number): number => {
+        if (act === origActs[d]) return restPen * 2;
+        const tie = variantSeed > 0 ? (((empIdx * 31 + d * 17 + act * 7 + variantSeed * 13) % 7) * 0.1) : 0;
+        if (isFreshBlankSeed) return restPen * 2 + tie;
+        if (d < empFirstAbsIdx && empFirstAbsIdx < Infinity) return restPen * 2 + 1200 + tie;
+        if (d < firstGlobalAbsIdx) return restPen * 2 + 400 + tie;
+        if (empHasAbsOrH8) return restPen * 2 + 120 + tie;
+        return restPen * 2 + 45 + tie;
+      };
+      const edgePens = (d: number, act: number, restPen: number): { penA: number; penB: number } => ({
+        penA: calcPenA(d, act, restPen),
+        penB: calcPenB(d, act, restPen)
+      });
 
       const maxPureOff = 4;
       const maxRest4 = 2;
@@ -911,7 +950,7 @@ function calculateAbsReadjustmentsCore(
         }
       }
 
-      const allowed0 = dayAllowed[0];
+      const allowed0 = { includes: (a: number) => isAllowed(0, a) };
       const startEdges: Array<{ act: number; nextState: number; penA: number; penB: number; softPen: number }> = [];
       if (activeTailWork.length > 0) {
         const curShift = activeTailWork[activeTailWork.length - 1];
@@ -1011,7 +1050,7 @@ function calculateAbsReadjustmentsCore(
       }
 
       if (startEdges.length === 0) {
-        return { emp, isFixedTir: false, origCodes, origActs, layers: [], feasible: false, maxNodes: 0, cAct: [], cNext: [] };
+        return emptyGenDag(emp, origCodes, origActs);
       }
 
       const activeStates: number[][] = Array.from({ length: daysCount + 1 }, () => []);
@@ -1023,7 +1062,25 @@ function calculateAbsReadjustmentsCore(
         }
       }
 
-      const stepTransitions = (d: number, st: number) => {
+      // Preallocated transition scratch buffers (zero array/object allocations across all states)
+      const trAct = new Int8Array(16);
+      const trNext = new Int32Array(16);
+      const trPenA = new Float32Array(16);
+      const trPenB = new Float32Array(16);
+      const trSoft = new Float32Array(16);
+
+      const fillTransitions = (d: number, st: number): number => {
+        let cnt = 0;
+        const mask = dayAllowedMask[d];
+        const pushTr = (act: number, nextState: number, restPen: number, softPen: number) => {
+          trAct[cnt] = act;
+          trNext[cnt] = nextState;
+          trPenA[cnt] = calcPenA(d, act, restPen);
+          trPenB[cnt] = calcPenB(d, act, restPen);
+          trSoft[cnt] = softPen;
+          cnt++;
+        };
+
         const sb = st & 1;
         const t0 = st >> 1;
         const r4 = t0 % 3;
@@ -1034,90 +1091,78 @@ function calculateAbsReadjustmentsCore(
         const t3 = (t2 - ml) / 13;
         const sh = t3 % 4;
         const w = (t3 - sh) / 4;
-        const allowed = dayAllowed[d];
         const prevWasLeave = origActs[d - 1] === 4 || origActs[d - 1] === 5;
-        const out: Array<{ act: number; nextState: number; penA: number; penB: number; softPen: number }> = [];
 
         if (ml < 10) {
           const isUnb = ml >= 5;
           const len = isUnb ? ml - 4 : ml + 1;
-          if (len < 5 && w + 1 <= effectiveTarget && allowed.includes(sh)) {
-            out.push({ act: sh, nextState: enc(w + 1, sh, ml + 1, 0, r4, sb), ...edgePens(d, sh, 0), softPen: 0 });
+          if (len < 5 && w + 1 <= effectiveTarget && (mask & (1 << sh)) !== 0) {
+            pushTr(sh, enc(w + 1, sh, ml + 1, 0, r4, sb), 0, 0);
           }
-          if (allowed.includes(3)) {
+          if ((mask & 8) !== 0) {
             if (len >= 4 || isUnb) {
-              out.push({ act: 3, nextState: enc(w, sh, 10, 1, r4, sb), ...edgePens(d, 3, 0), softPen: 0 });
+              pushTr(3, enc(w, sh, 10, 1, r4, sb), 0, 0);
             } else if (len === 3 && maxShort3 >= 1 && sb === 0) {
-              out.push({ act: 3, nextState: enc(w, sh, 10, 1, r4, 1), ...edgePens(d, 3, 0), softPen: 350 });
+              pushTr(3, enc(w, sh, 10, 1, r4, 1), 0, 350);
             }
           }
-          // Ending work block immediately before ABS/H8 is always exempt (adjAfter)
-          if (allowed.includes(4)) {
-            out.push({ act: 4, nextState: enc(w, sh, 10, 0, r4, sb), ...edgePens(d, 4, 0), softPen: 0 });
-          }
-          if (allowed.includes(5)) {
-            out.push({ act: 5, nextState: enc(w, sh, 10, 0, r4, sb), ...edgePens(d, 5, 0), softPen: 0 });
-          }
+          if ((mask & 16) !== 0) pushTr(4, enc(w, sh, 10, 0, r4, sb), 0, 0);
+          if ((mask & 32) !== 0) pushTr(5, enc(w, sh, 10, 0, r4, sb), 0, 0);
         } else {
           const restLen = ml - 9;
           const nextMl = Math.min(12, ml + 1);
-          if (offS < maxPureOff && allowed.includes(3)) {
+          if (offS < maxPureOff && (mask & 8) !== 0) {
             const isR4 = offS === 3 ? 1 : 0;
             if (r4 + isR4 <= maxRest4) {
-              out.push({
-                act: 3,
-                nextState: enc(w, sh, nextMl, offS + 1, r4 + isR4, sb),
-                ...edgePens(d, 3, 0),
-                softPen: isR4 > 0 ? 12 : 0
-              });
+              pushTr(3, enc(w, sh, nextMl, offS + 1, r4 + isR4, sb), 0, isR4 > 0 ? 12 : 0);
             }
           }
-          if (allowed.includes(4)) {
-            out.push({ act: 4, nextState: enc(w, sh, nextMl, 0, r4, sb), ...edgePens(d, 4, 0), softPen: 0 });
-          }
-          if (allowed.includes(5)) {
-            out.push({ act: 5, nextState: enc(w, sh, nextMl, 0, r4, sb), ...edgePens(d, 5, 0), softPen: 0 });
-          }
+          if ((mask & 16) !== 0) pushTr(4, enc(w, sh, nextMl, 0, r4, sb), 0, 0);
+          if ((mask & 32) !== 0) pushTr(5, enc(w, sh, nextMl, 0, r4, sb), 0, 0);
           if (w + 1 <= effectiveTarget) {
             const nextMlStart = prevWasLeave ? 5 : 0;
             if (sh === 3) {
-              for (const ns of [0, 1, 2]) {
-                if (allowed.includes(ns)) {
-                  out.push({ act: ns, nextState: enc(w + 1, ns, nextMlStart, 0, r4, sb), ...edgePens(d, ns, 0), softPen: 0 });
+              for (let ns = 0; ns < 3; ns++) {
+                if ((mask & (1 << ns)) !== 0) {
+                  pushTr(ns, enc(w + 1, ns, nextMlStart, 0, r4, sb), 0, 0);
                 }
               }
             } else if (restLen >= (sh === 2 ? 2 : (prevWasLeave ? 1 : minNonNightRest))) {
               const ns = GEN_NEXT[sh];
-              if (allowed.includes(ns)) {
+              if ((mask & (1 << ns)) !== 0) {
                 const rPen = sh !== 2 && restLen === 1 && !prevWasLeave ? 250 : 0;
-                out.push({ act: ns, nextState: enc(w + 1, ns, nextMlStart, 0, r4, sb), ...edgePens(d, ns, rPen), softPen: 0 });
+                pushTr(ns, enc(w + 1, ns, nextMlStart, 0, r4, sb), rPen, 0);
               }
-              if (prevWasLeave && allowed.includes(sh)) {
-                out.push({ act: sh, nextState: enc(w + 1, sh, nextMlStart, 0, r4, sb), ...edgePens(d, sh, 0), softPen: 0 });
+              if (prevWasLeave && (mask & (1 << sh)) !== 0) {
+                pushTr(sh, enc(w + 1, sh, nextMlStart, 0, r4, sb), 0, 0);
               }
               if (allowEmergencyRotation) {
                 const rPen = sh !== 2 && restLen === 1 && !prevWasLeave ? 250 : 0;
-                for (const alt of [0, 1, 2]) {
-                  if (alt === ns || !allowed.includes(alt)) continue;
+                for (let alt = 0; alt < 3; alt++) {
+                  if (alt === ns || (mask & (1 << alt)) === 0) continue;
                   if (alt === sh && sh === 2) continue; // Never N -> N
                   if (alt === sh && prevWasLeave) continue;
                   const emSoft = alt === sh ? 5000 : 2500;
-                  out.push({ act: alt, nextState: enc(w + 1, alt, nextMlStart, 0, r4, sb), ...edgePens(d, alt, rPen + emSoft), softPen: emSoft });
+                  pushTr(alt, enc(w + 1, alt, nextMlStart, 0, r4, sb), rPen + emSoft, emSoft);
                 }
               }
             }
           }
         }
-        return out;
+        return cnt;
       };
 
       for (let d = 1; d < daysCount; d++) {
         seen.fill(0);
-        for (const st of activeStates[d]) {
-          for (const tr of stepTransitions(d, st)) {
-            if (!seen[tr.nextState]) {
-              seen[tr.nextState] = 1;
-              activeStates[d + 1].push(tr.nextState);
+        const statesD = activeStates[d];
+        const nextList = activeStates[d + 1];
+        for (let si = 0; si < statesD.length; si++) {
+          const cnt = fillTransitions(d, statesD[si]);
+          for (let ti = 0; ti < cnt; ti++) {
+            const ns = trNext[ti];
+            if (!seen[ns]) {
+              seen[ns] = 1;
+              nextList.push(ns);
             }
           }
         }
@@ -1140,56 +1185,121 @@ function calculateAbsReadjustmentsCore(
         }
       }
       if (termIdx === 0) {
-        return { emp, isFixedTir: false, origCodes, origActs, layers: [], feasible: false, maxNodes: 0, cAct: [], cNext: [] };
+        return emptyGenDag(emp, origCodes, origActs);
       }
-
-      const layers: GenEdge[][][] = new Array(daysCount);
-      const reachCur = new Int32Array(numStates);
-      for (let d = daysCount - 1; d >= 1; d--) {
-        reachCur.fill(-1);
-        const dayLayer: GenEdge[][] = [];
-        for (const st of activeStates[d]) {
-          const nodeEdges: GenEdge[] = [];
-          for (const tr of stepTransitions(d, st)) {
-            const nxtIdx = reachNext[tr.nextState];
-            if (nxtIdx !== -1) {
-              nodeEdges.push({ act: tr.act, nextNode: nxtIdx, penA: tr.penA, penB: tr.penB, softPen: tr.softPen });
-            }
-          }
-          if (nodeEdges.length > 0) {
-            reachCur[st] = dayLayer.length;
-            dayLayer.push(nodeEdges);
-          }
-        }
-        if (dayLayer.length === 0) {
-          return { emp, isFixedTir: false, origCodes, origActs, layers: [], feasible: false, maxNodes: 0, cAct: [], cNext: [] };
-        }
-        layers[d] = dayLayer;
-        reachNext.set(reachCur);
-      }
-
-      const rootEdges: GenEdge[] = [];
-      for (const e of startEdges) {
-        const nxtIdx = reachNext[e.nextState];
-        if (nxtIdx !== -1) {
-          rootEdges.push({ act: e.act, nextNode: nxtIdx, penA: e.penA, penB: e.penB, softPen: e.softPen });
-        }
-      }
-      if (rootEdges.length === 0) {
-        return { emp, isFixedTir: false, origCodes, origActs, layers: [], feasible: false, maxNodes: 0, cAct: [], cNext: [] };
-      }
-      layers[0] = [rootEdges];
 
       let maxNodes = 1;
       const cAct: Int8Array[] = new Array(daysCount);
       const cNext: Int32Array[] = new Array(daysCount);
-      for (let d = 0; d < daysCount; d++) {
-        const len = layers[d].length;
-        if (len > maxNodes) maxNodes = len;
-        cAct[d] = new Int8Array(len);
-        cNext[d] = new Int32Array(len);
+      const dayOffsets: Int32Array[] = new Array(daysCount);
+      const dayActs: Int8Array[] = new Array(daysCount);
+      const dayNexts: Int32Array[] = new Array(daysCount);
+      const dayPenA: Float32Array[] = new Array(daysCount);
+      const dayPenB: Float32Array[] = new Array(daysCount);
+      const daySoftPens: Float32Array[] = new Array(daysCount);
+
+      const reachCur = new Int32Array(numStates);
+      let capEdges = 4096;
+      let bufAct = new Int8Array(capEdges);
+      let bufNext = new Int32Array(capEdges);
+      let bufPenA = new Float32Array(capEdges);
+      let bufPenB = new Float32Array(capEdges);
+      let bufSoft = new Float32Array(capEdges);
+
+      for (let d = daysCount - 1; d >= 1; d--) {
+        reachCur.fill(-1);
+        const statesD = activeStates[d];
+        const needCap = statesD.length * 10 + 16;
+        if (needCap > capEdges) {
+          capEdges = needCap * 2;
+          bufAct = new Int8Array(capEdges);
+          bufNext = new Int32Array(capEdges);
+          bufPenA = new Float32Array(capEdges);
+          bufPenB = new Float32Array(capEdges);
+          bufSoft = new Float32Array(capEdges);
+        }
+        const tmpOffsets = new Int32Array(statesD.length + 1);
+        let nodeCount = 0;
+        let edgeCount = 0;
+
+        for (let si = 0; si < statesD.length; si++) {
+          const st = statesD[si];
+          const cnt = fillTransitions(d, st);
+          const edgeStart = edgeCount;
+          for (let ti = 0; ti < cnt; ti++) {
+            const nxtIdx = reachNext[trNext[ti]];
+            if (nxtIdx !== -1) {
+              bufAct[edgeCount] = trAct[ti];
+              bufNext[edgeCount] = nxtIdx;
+              bufPenA[edgeCount] = trPenA[ti];
+              bufPenB[edgeCount] = trPenB[ti];
+              bufSoft[edgeCount] = trSoft[ti];
+              edgeCount++;
+            }
+          }
+          if (edgeCount > edgeStart) {
+            tmpOffsets[nodeCount] = edgeStart;
+            reachCur[st] = nodeCount;
+            nodeCount++;
+          }
+        }
+        if (nodeCount === 0) {
+          return emptyGenDag(emp, origCodes, origActs);
+        }
+        tmpOffsets[nodeCount] = edgeCount;
+        if (nodeCount > maxNodes) maxNodes = nodeCount;
+
+        cAct[d] = new Int8Array(nodeCount);
+        cNext[d] = new Int32Array(nodeCount);
+        dayOffsets[d] = tmpOffsets.slice(0, nodeCount + 1);
+        dayActs[d] = bufAct.slice(0, edgeCount);
+        dayNexts[d] = bufNext.slice(0, edgeCount);
+        dayPenA[d] = bufPenA.slice(0, edgeCount);
+        dayPenB[d] = bufPenB.slice(0, edgeCount);
+        daySoftPens[d] = bufSoft.slice(0, edgeCount);
+        reachNext.set(reachCur);
       }
-      return { emp, isFixedTir: false, origCodes, origActs, layers, feasible: true, maxNodes, cAct, cNext };
+
+      let rootEdgeCount = 0;
+      for (const e of startEdges) {
+        const nxtIdx = reachNext[e.nextState];
+        if (nxtIdx !== -1) {
+          bufAct[rootEdgeCount] = e.act;
+          bufNext[rootEdgeCount] = nxtIdx;
+          bufPenA[rootEdgeCount] = e.penA;
+          bufPenB[rootEdgeCount] = e.penB;
+          bufSoft[rootEdgeCount] = e.softPen;
+          rootEdgeCount++;
+        }
+      }
+      if (rootEdgeCount === 0) {
+        return emptyGenDag(emp, origCodes, origActs);
+      }
+      cAct[0] = new Int8Array(1);
+      cNext[0] = new Int32Array(1);
+      dayOffsets[0] = new Int32Array([0, rootEdgeCount]);
+      dayActs[0] = bufAct.slice(0, rootEdgeCount);
+      dayNexts[0] = bufNext.slice(0, rootEdgeCount);
+      dayPenA[0] = bufPenA.slice(0, rootEdgeCount);
+      dayPenB[0] = bufPenB.slice(0, rootEdgeCount);
+      daySoftPens[0] = bufSoft.slice(0, rootEdgeCount);
+
+      return {
+        emp,
+        isFixedTir: false,
+        origCodes,
+        origActs,
+        feasible: true,
+        maxNodes,
+        cAct,
+        cNext,
+        dayOffsets,
+        dayActs,
+        dayNexts,
+        dayPenA,
+        dayPenB,
+        daySoftPens
+      };
     };
 
     let dpNextGen = new Float64Array(512);
@@ -1312,9 +1422,15 @@ function calculateAbsReadjustmentsCore(
         }
       }
 
-      const { layers, cAct, cNext } = dag;
+      const { dayOffsets, dayActs, dayNexts, dayPenA, dayPenB, daySoftPens, cAct, cNext } = dag;
+      const softMult = mode === 2 && !isFreshBlankSeed ? 1.5 : 1;
       for (let d = daysCount - 1; d >= 0; d--) {
-        const layer = layers[d];
+        const offsets = dayOffsets[d];
+        const acts = dayActs[d];
+        const nexts = dayNexts[d];
+        const pens = mode === 2 ? dayPenB[d] : mode === 0 ? dayPenA[d] : null;
+        const softs = daySoftPens[d];
+        const numNodes = offsets.length - 1;
         const isLast = d === daysCount - 1;
         const cA = cAct[d];
         const cN = cNext[d];
@@ -1324,23 +1440,21 @@ function calculateAbsReadjustmentsCore(
         const c2 = dayCostGen[base + 2];
         const c3 = dayCostGen[base + 3];
 
-        const softMult = mode === 2 && !isFreshBlankSeed ? 1.5 : 1;
-        for (let u = 0; u < layer.length; u++) {
-          const edges = layer[u];
+        for (let u = 0; u < numNodes; u++) {
           let bestVal = Infinity;
           let bestA = 3;
           let bestV = 0;
-          for (let ei = 0; ei < edges.length; ei++) {
-            const edge = edges[ei];
-            const act = edge.act;
+          for (let ei = offsets[u]; ei < offsets[u + 1]; ei++) {
+            const act = acts[ei];
             const actCost = act === 0 ? c0 : act === 1 ? c1 : act === 2 ? c2 : c3;
-            const edgePen = (mode === 2 ? edge.penB : (mode === 0 ? edge.penA : 0)) + edge.softPen * softMult;
-            const vCost = isLast ? 0 : dpNextGen[edge.nextNode];
+            const nxt = nexts[ei];
+            const edgePen = (pens ? pens[ei] : 0) + softs[ei] * softMult;
+            const vCost = isLast ? 0 : dpNextGen[nxt];
             const val = actCost + edgePen + vCost;
             if (val < bestVal) {
               bestVal = val;
               bestA = act;
-              bestV = edge.nextNode;
+              bestV = nxt;
             }
           }
           dpCurGen[u] = bestVal;
@@ -1409,15 +1523,20 @@ function calculateAbsReadjustmentsCore(
         for (let d = 0; d < daysCount; d++) {
           const act = p[d];
           if (act !== dg.origActs[d]) diffCount++;
-          const edges = dg.layers[d][u];
-          for (let ei = 0; ei < edges.length; ei++) {
-            if (edges[ei].act === act) {
-              const sPen = edges[ei].softPen * softMult;
-              const ep = (mode === 2 ? edges[ei].penB : (mode === 0 ? edges[ei].penA : 0)) + sPen;
+          const offsets = dg.dayOffsets[d];
+          const acts = dg.dayActs[d];
+          const nexts = dg.dayNexts[d];
+          const penA = dg.dayPenA[d];
+          const penB = dg.dayPenB[d];
+          const softs = dg.daySoftPens[d];
+          for (let ei = offsets[u]; ei < offsets[u + 1]; ei++) {
+            if (acts[ei] === act) {
+              const sPen = softs[ei] * softMult;
+              const ep = (mode === 2 ? penB[ei] : mode === 0 ? penA[ei] : 0) + sPen;
               weightedTotal += ep;
               total += ep;
-              editPenB += edges[ei].penB + sPen;
-              u = edges[ei].nextNode;
+              editPenB += penB[ei] + sPen;
+              u = nexts[ei];
               break;
             }
           }
@@ -1498,13 +1617,12 @@ function calculateAbsReadjustmentsCore(
       for (const dg of dags) {
         for (let d = 0; d < daysCount; d++) {
           let hasA = false, hasM = false, hasN = false;
-          for (const layerEdges of dg.layers[d]) {
-            for (let ei = 0; ei < layerEdges.length; ei++) {
-              const a = layerEdges[ei].act;
-              if (a === 0) hasA = true;
-              else if (!dg.isFixedTir && a === 1) hasM = true;
-              else if (!dg.isFixedTir && a === 2) hasN = true;
-            }
+          const acts = dg.dayActs[d];
+          for (let ei = 0; ei < acts.length; ei++) {
+            const a = acts[ei];
+            if (a === 0) hasA = true;
+            else if (!dg.isFixedTir && a === 1) hasM = true;
+            else if (!dg.isFixedTir && a === 2) hasN = true;
           }
           if (hasA) {
             availA[d]++;
@@ -1652,7 +1770,7 @@ function calculateAbsReadjustmentsCore(
       const isEmergencyPass = ti === absTiers.length;
       if (isEmergencyPass) {
         if (foundCompliantTier || bestStrictGen) break;
-        s5DeadlineMs = performance.now() + 1500;
+        s5DeadlineMs = performance.now() + (timeBudgetMs !== undefined ? Math.min(400, Math.round(timeBudgetMs * 0.25)) : 1500);
       }
       if (foundCompliantTier && !isGenStrictAlign) break;
       const nowMs = performance.now();
@@ -1710,8 +1828,14 @@ function calculateAbsReadjustmentsCore(
           return dg;
         });
 
-        if (dags.some((g) => !g.feasible) || (!isEmergencyPass && !hasSufficientGenCapacity(dags, tier))) continue;
+        if (dags.some((g) => !g.feasible)) continue;
+        const capOk = hasSufficientGenCapacity(dags, tier);
+        if (!isEmergencyPass && !capOk) continue;
         if (lockMode !== 'none' && fallbackToNoneCount > Math.floor(G / 2)) continue;
+        // If even the minRest=1 diagnostic pass cannot satisfy daily capacity (e.g. needs Tier 5),
+        // run only 1 quick diagnostic restart (~120ms) instead of grinding for 1,500ms.
+        const effectiveLockDeadlineMs =
+          isEmergencyPass && !capOk ? Math.min(lockModeDeadlineMs, performance.now() + 120) : lockModeDeadlineMs;
 
         const genDayActMasks = buildGenDayActMasks(dags);
         const origPathsValid = dags.map((dg) => isGenPathValid(dg, dg.origActs));
@@ -1729,7 +1853,7 @@ function calculateAbsReadjustmentsCore(
             : 2;
 
         for (let restart = 0; restart < numRestarts; restart++) {
-          if (performance.now() >= lockModeDeadlineMs) break;
+          if (performance.now() >= effectiveLockDeadlineMs) break;
 
           gDayWeights.fill(1);
           const curM = new Int32Array(daysCount);
@@ -1850,7 +1974,7 @@ function calculateAbsReadjustmentsCore(
             let temp = deepOnlyRestart ? 1600 : 300;
             let cool = deepOnlyRestart ? 0.994 : 0.985;
             for (let step = 0; step < saSteps && bestRH > 0; step++) {
-              if ((step & 15) === 0 && performance.now() >= lockModeDeadlineMs) break;
+              if ((step & 15) === 0 && performance.now() >= effectiveLockDeadlineMs) break;
 
               if (!deepOnlyRestart && step === gentleSteps) {
                 paths = bestRPaths.map((p) => p);
@@ -2316,7 +2440,8 @@ export function calculateAbsReadjustments(
   preferredEmployeeSchedule?: { employee: string; shifts: Record<string, string> },
   alignmentMode: 'normal' | 'strict' | 'deep' = 'normal',
   excludedEmployees: string[] = [],
-  allowEmergencyTier: boolean = false
+  allowEmergencyTier: boolean = false,
+  timeBudgetMs?: number
 ): ReadjustmentProposal {
   const excludedSet = new Set(excludedEmployees);
   const solverRows: Record<string, Record<string, string>> = {};
@@ -2334,7 +2459,8 @@ export function calculateAbsReadjustments(
     variantSeed,
     preferredEmployeeSchedule,
     alignmentMode,
-    allowEmergencyTier
+    allowEmergencyTier,
+    timeBudgetMs
   );
 
   const updatedRows: Record<string, Record<string, string>> = {};

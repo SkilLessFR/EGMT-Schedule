@@ -23,7 +23,6 @@ export interface DagEdge {
 }
 
 export interface EmpDag {
-  layers: DagEdge[][][];
   feasible: boolean;
   maxNodes: number;
   cAct: Int8Array[];
@@ -58,7 +57,8 @@ export function buildStage3EmpDag(
   adjLeaveBefore: boolean,
   maxRest4: number = 2,
   histRestHasLeave: boolean = false,
-  allowEmergencyRotation: boolean = false
+  allowEmergencyRotation: boolean = false,
+  emergencyDayMask?: ReadonlyArray<boolean>
 ): EmpDag {
   const maxRest = maxRest4 > 0 ? 4 : 3;
   const s3Stride = Math.max(1, maxShort3 + 1);
@@ -79,7 +79,6 @@ export function buildStage3EmpDag(
   }
 
   const emptyResult = (): EmpDag => ({
-    layers: [],
     feasible: false,
     maxNodes: 0,
     cAct: [],
@@ -145,7 +144,7 @@ export function buildStage3EmpDag(
         if (adjLeaveBefore) {
           startEdges.push({ act: lastIdx, nextState: encState(1, lastIdx, firstMl, 0, 0), pen: 0, softPen: 0 });
         }
-        if (allowEmergencyRotation) {
+        if (allowEmergencyRotation && (!emergencyDayMask || emergencyDayMask[0])) {
           for (const alt of [0, 1, 2]) {
             if (alt === ns) continue;
             if (alt === lastIdx && lastIdx === 2) continue; // Never N -> N
@@ -176,9 +175,22 @@ export function buildStage3EmpDag(
     }
   }
 
-  const stepTransitions = (
-    state: number
-  ): Array<{ act: number; nextState: number; pen: number; softPen: number }> => {
+  // Preallocated transition scratch buffers (zero array/object allocations per state)
+  const trAct = new Int8Array(12);
+  const trNext = new Int32Array(12);
+  const trPen = new Float32Array(12);
+  const trSoft = new Float32Array(12);
+
+  const fillTransitions = (d: number, state: number): number => {
+    let cnt = 0;
+    const pushTr = (act: number, nextState: number, pen: number, softPen: number) => {
+      trAct[cnt] = act;
+      trNext[cnt] = nextState;
+      trPen[cnt] = pen;
+      trSoft[cnt] = softPen;
+      cnt++;
+    };
+
     const r4 = state % r4Stride;
     const t0 = (state - r4) / r4Stride;
     const s3 = t0 % s3Stride;
@@ -187,72 +199,60 @@ export function buildStage3EmpDag(
     const tmp = (t1 - ml) / 14;
     const sh = tmp % 4;
     const w = (tmp - sh) / 4;
-    const out: Array<{ act: number; nextState: number; pen: number; softPen: number }> = [];
 
     if (ml < 10) {
       const isUnb = ml >= 5;
       const len = isUnb ? ml - 4 : ml + 1;
       if (len < 5 && w + 1 <= targetWorkingDays) {
-        out.push({ act: sh, nextState: encState(w + 1, sh, ml + 1, s3, r4), pen: 0, softPen: 0 });
+        pushTr(sh, encState(w + 1, sh, ml + 1, s3, r4), 0, 0);
       }
       if (len >= 4 || isUnb) {
-        out.push({
-          act: 3,
-          nextState: encState(w, sh, 10, s3, r4),
-          pen: 0,
-          softPen: 0
-        });
+        pushTr(3, encState(w, sh, 10, s3, r4), 0, 0);
       } else if (len === 3 && s3 < maxShort3) {
-        out.push({
-          act: 3,
-          nextState: encState(w, sh, 10, s3 + 1, r4),
-          pen: 100,
-          softPen: 0
-        });
+        pushTr(3, encState(w, sh, 10, s3 + 1, r4), 100, 0);
       }
     } else {
       const len = ml - 9;
       if (len < maxRest) {
         const isR4 = len === 3 ? 1 : 0;
         if (r4 + isR4 <= maxRest4) {
-          out.push({
-            act: 3,
-            nextState: encState(w, sh, ml + 1, s3, r4 + isR4),
-            pen: 0,
-            softPen: isR4 > 0 ? 12 : 0
-          });
+          pushTr(3, encState(w, sh, ml + 1, s3, r4 + isR4), 0, isR4 > 0 ? 12 : 0);
         }
       }
       if (w + 1 <= targetWorkingDays) {
         if (sh === 3) {
-          for (const ns of [0, 1, 2]) {
-            out.push({ act: ns, nextState: encState(w + 1, ns, 0, s3, r4), pen: 0, softPen: 0 });
+          for (let ns = 0; ns < 3; ns++) {
+            pushTr(ns, encState(w + 1, ns, 0, s3, r4), 0, 0);
           }
         } else if (len >= (sh === 2 ? 2 : minNonNightRest)) {
           const ns = NEXT_SH[sh];
           const pen = sh !== 2 && len === 1 ? 250 : 0;
-          out.push({ act: ns, nextState: encState(w + 1, ns, 0, s3, r4), pen, softPen: 0 });
-          if (allowEmergencyRotation) {
-            for (const alt of [0, 1, 2]) {
+          pushTr(ns, encState(w + 1, ns, 0, s3, r4), pen, 0);
+          if (allowEmergencyRotation && (!emergencyDayMask || emergencyDayMask[d])) {
+            for (let alt = 0; alt < 3; alt++) {
               if (alt === ns) continue;
               if (alt === sh && sh === 2) continue; // Never N -> N
               const emSoft = alt === sh ? 5000 : 2500;
-              out.push({ act: alt, nextState: encState(w + 1, alt, 0, s3, r4), pen, softPen: emSoft });
+              pushTr(alt, encState(w + 1, alt, 0, s3, r4), pen, emSoft);
             }
           }
         }
       }
     }
-    return out;
+    return cnt;
   };
 
   for (let d = 1; d < daysCount; d++) {
     seen.fill(0);
-    for (const st of activeStates[d]) {
-      for (const tr of stepTransitions(st)) {
-        if (!seen[tr.nextState]) {
-          seen[tr.nextState] = 1;
-          activeStates[d + 1].push(tr.nextState);
+    const statesD = activeStates[d];
+    const nextList = activeStates[d + 1];
+    for (let si = 0; si < statesD.length; si++) {
+      const cnt = fillTransitions(d, statesD[si]);
+      for (let ti = 0; ti < cnt; ti++) {
+        const ns = trNext[ti];
+        if (!seen[ns]) {
+          seen[ns] = 1;
+          nextList.push(ns);
         }
       }
     }
@@ -275,38 +275,406 @@ export function buildStage3EmpDag(
   }
   if (termIdx === 0) return emptyResult();
 
-  const layers: DagEdge[][][] = new Array(daysCount);
+  let maxNodes = 1;
+  const cAct: Int8Array[] = new Array(daysCount);
+  const cNext: Int32Array[] = new Array(daysCount);
+  const dayOffsets: Int32Array[] = new Array(daysCount);
+  const dayActs: Int8Array[] = new Array(daysCount);
+  const dayNexts: Int32Array[] = new Array(daysCount);
+  const dayPens: Float32Array[] = new Array(daysCount);
+  const daySoftPens: Float32Array[] = new Array(daysCount);
+
   const reachCur = new Int32Array(numStatesPerDay);
+  // Reusable flat edge buffers per day layer (max 12 edges per state)
+  let capEdges = 4096;
+  let bufAct = new Int8Array(capEdges);
+  let bufNext = new Int32Array(capEdges);
+  let bufPen = new Float32Array(capEdges);
+  let bufSoft = new Float32Array(capEdges);
+
   for (let d = daysCount - 1; d >= 1; d--) {
     reachCur.fill(-1);
-    const dayLayer: DagEdge[][] = [];
-    for (const st of activeStates[d]) {
-      const nodeEdges: DagEdge[] = [];
-      for (const tr of stepTransitions(st)) {
-        const nxtIdx = reachNext[tr.nextState];
+    const statesD = activeStates[d];
+    const needCap = statesD.length * 8 + 16;
+    if (needCap > capEdges) {
+      capEdges = needCap * 2;
+      bufAct = new Int8Array(capEdges);
+      bufNext = new Int32Array(capEdges);
+      bufPen = new Float32Array(capEdges);
+      bufSoft = new Float32Array(capEdges);
+    }
+    const tmpOffsets = new Int32Array(statesD.length + 1);
+    let nodeCount = 0;
+    let edgeCount = 0;
+
+    for (let si = 0; si < statesD.length; si++) {
+      const st = statesD[si];
+      const cnt = fillTransitions(d, st);
+      const edgeStart = edgeCount;
+      for (let ti = 0; ti < cnt; ti++) {
+        const nxtIdx = reachNext[trNext[ti]];
         if (nxtIdx !== -1) {
-          nodeEdges.push({ act: tr.act, nextNode: nxtIdx, pen: tr.pen, softPen: tr.softPen });
+          bufAct[edgeCount] = trAct[ti];
+          bufNext[edgeCount] = nxtIdx;
+          bufPen[edgeCount] = trPen[ti];
+          bufSoft[edgeCount] = trSoft[ti];
+          edgeCount++;
         }
       }
-      if (nodeEdges.length > 0) {
-        reachCur[st] = dayLayer.length;
-        dayLayer.push(nodeEdges);
+      if (edgeCount > edgeStart) {
+        tmpOffsets[nodeCount] = edgeStart;
+        reachCur[st] = nodeCount;
+        nodeCount++;
       }
     }
-    if (dayLayer.length === 0) return emptyResult();
-    layers[d] = dayLayer;
+    if (nodeCount === 0) return emptyResult();
+    tmpOffsets[nodeCount] = edgeCount;
+    if (nodeCount > maxNodes) maxNodes = nodeCount;
+
+    cAct[d] = new Int8Array(nodeCount);
+    cNext[d] = new Int32Array(nodeCount);
+    dayOffsets[d] = tmpOffsets.slice(0, nodeCount + 1);
+    dayActs[d] = bufAct.slice(0, edgeCount);
+    dayNexts[d] = bufNext.slice(0, edgeCount);
+    dayPens[d] = bufPen.slice(0, edgeCount);
+    daySoftPens[d] = bufSoft.slice(0, edgeCount);
     reachNext.set(reachCur);
   }
 
-  const rootEdges: DagEdge[] = [];
+  let rootEdgeCount = 0;
   for (const e of startEdges) {
     const nxtIdx = reachNext[e.nextState];
     if (nxtIdx !== -1) {
-      rootEdges.push({ act: e.act, nextNode: nxtIdx, pen: e.pen, softPen: e.softPen });
+      bufAct[rootEdgeCount] = e.act;
+      bufNext[rootEdgeCount] = nxtIdx;
+      bufPen[rootEdgeCount] = e.pen;
+      bufSoft[rootEdgeCount] = e.softPen;
+      rootEdgeCount++;
     }
   }
-  if (rootEdges.length === 0) return emptyResult();
-  layers[0] = [rootEdges];
+  if (rootEdgeCount === 0) return emptyResult();
+  cAct[0] = new Int8Array(1);
+  cNext[0] = new Int32Array(1);
+  dayOffsets[0] = new Int32Array([0, rootEdgeCount]);
+  dayActs[0] = bufAct.slice(0, rootEdgeCount);
+  dayNexts[0] = bufNext.slice(0, rootEdgeCount);
+  dayPens[0] = bufPen.slice(0, rootEdgeCount);
+  daySoftPens[0] = bufSoft.slice(0, rootEdgeCount);
+
+  return {
+    feasible: true,
+    maxNodes,
+    cAct,
+    cNext,
+    dayOffsets,
+    dayActs,
+    dayNexts,
+    dayPens,
+    daySoftPens
+  };
+}
+
+/**
+ * Builds a zero-object CSR EmpDag for an employee when the target month contains pre-planned
+ * leaves (H8 / ABS / CM). Leave days emit act = 3 in CSR (restored to their exact leave code
+ * when building rows) and enforce exact validator rules (reduced norm, adjBefore/adjAfter block
+ * exemptions, leave-split rotation rules, exempt rest runs containing leaves, and >=2 rest gap).
+ */
+export function buildLeaveAwareEmpDag(
+  rawHistory: string[],
+  daysCount: number,
+  targetWorkingDays: number,
+  minNonNightRest: number,
+  maxShort3: number,
+  maxRest4: number,
+  leaveMask: ReadonlyArray<boolean>,
+  allowEmergencyRotation: boolean = false,
+  emergencyDayMask?: ReadonlyArray<boolean>
+): EmpDag {
+  const emptyResult = (): EmpDag => ({
+    feasible: false,
+    maxNodes: 0,
+    cAct: [],
+    cNext: [],
+    dayOffsets: [],
+    dayActs: [],
+    dayNexts: [],
+    dayPens: [],
+    daySoftPens: []
+  });
+
+  let leaveCount = 0;
+  for (let d = 0; d < daysCount; d++) {
+    if (leaveMask[d]) leaveCount++;
+  }
+  const effectiveTarget = Math.max(0, targetWorkingDays - leaveCount);
+  if (effectiveTarget > daysCount - leaveCount) return emptyResult();
+
+  const maxRest = maxRest4 > 0 ? 4 : 3;
+  const s3Stride = Math.max(1, maxShort3 + 1);
+  const r4Stride = Math.max(1, maxRest4 + 1);
+  // State layout: (((((w * 4 + sh) * 14 + ml) * 5 + offS) * 3 + lv) * s3Stride + s3) * r4Stride + r4
+  const numStatesPerDay = (effectiveTarget + 1) * 4 * 14 * 5 * 3 * s3Stride * r4Stride;
+  const enc = (
+    w: number,
+    sh: number,
+    ml: number,
+    offS: number,
+    lv: number,
+    s3: number,
+    r4: number
+  ): number =>
+    (((((w * 4 + sh) * 14 + ml) * 5 + offS) * 3 + lv) * s3Stride + s3) * r4Stride + r4;
+
+  const history = rawHistory.map((s) => (DAG_LEAVE_CODES.has(s) ? 'OFF' : s));
+  const hasHistory = history.length > 0;
+  const activeTailWork = getActiveTailBlock(history);
+  const activeTailRest = activeTailWork.length === 0 ? getActiveTailRest(history) : [];
+  let lastHistWork: string | null = null;
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (history[i] === 'A' || history[i] === 'M' || history[i] === 'N') {
+      lastHistWork = history[i];
+      break;
+    }
+  }
+
+  const startEdges: Array<{ act: number; nextState: number; pen: number; softPen: number }> = [];
+  const isLeave0 = Boolean(leaveMask[0]);
+
+  if (activeTailWork.length > 0) {
+    const curShift = activeTailWork[activeTailWork.length - 1];
+    const curIdx = shToIdx(curShift);
+    const totalWorkTail = activeTailWork.length;
+    const idxBefore = rawHistory.length - 1 - totalWorkTail;
+    const adjLeaveBefore = idxBefore >= 0 && DAG_LEAVE_CODES.has(rawHistory[idxBefore]);
+    let sameLen = 0;
+    for (let i = totalWorkTail - 1; i >= 0 && activeTailWork[i] === curShift; i--) sameLen++;
+
+    if (isLeave0) {
+      // Ending work block immediately before leave is exempt (adjAfter)
+      startEdges.push({ act: 3, nextState: enc(0, curIdx, 10, 0, 1, 0, 0), pen: 0, softPen: 0 });
+    } else {
+      if (totalWorkTail < 5 && effectiveTarget >= 1) {
+        const nextMl = adjLeaveBefore ? 5 + totalWorkTail : totalWorkTail;
+        startEdges.push({ act: curIdx, nextState: enc(1, curIdx, nextMl, 0, 0, 0, 0), pen: 0, softPen: 0 });
+      }
+      if (sameLen >= 4 || adjLeaveBefore) {
+        startEdges.push({ act: 3, nextState: enc(0, curIdx, 10, 1, 0, 0, 0), pen: 0, softPen: 0 });
+      } else if (sameLen === 3 && maxShort3 >= 1) {
+        startEdges.push({ act: 3, nextState: enc(0, curIdx, 10, 1, 0, 1, 0), pen: 100, softPen: 0 });
+      }
+    }
+  } else if (hasHistory) {
+    const restLen = activeTailRest.length;
+    const lastIdx = lastHistWork ? shToIdx(lastHistWork) : 3;
+    const tailSlice = rawHistory.slice(rawHistory.length - restLen);
+    let initLv = 0;
+    for (const s of tailSlice) {
+      if (DAG_LEAVE_CODES.has(s)) initLv++;
+    }
+    if (initLv > 2) initLv = 2;
+    const histEndedOnLeave = rawHistory.length > 0 && DAG_LEAVE_CODES.has(rawHistory[rawHistory.length - 1]);
+    const nextMlRest = Math.min(13, 10 + restLen);
+
+    if (isLeave0) {
+      startEdges.push({
+        act: 3,
+        nextState: enc(0, lastIdx, nextMlRest, 0, Math.min(2, initLv + 1), 0, 0),
+        pen: 0,
+        softPen: 0
+      });
+    } else {
+      if (initLv > 0) {
+        startEdges.push({ act: 3, nextState: enc(0, lastIdx, nextMlRest, 0, initLv, 0, 0), pen: 0, softPen: 0 });
+      } else if (restLen < maxRest) {
+        const isR4 = restLen === 3 ? 1 : 0;
+        if (isR4 <= maxRest4) {
+          startEdges.push({
+            act: 3,
+            nextState: enc(0, lastIdx, nextMlRest, restLen + 1, 0, 0, isR4),
+            pen: 0,
+            softPen: isR4 > 0 ? 12 : 0
+          });
+        }
+      }
+
+      const reqRest = Math.max(2, lastIdx === 2 ? 2 : minNonNightRest);
+      if (effectiveTarget >= 1 && (lastIdx === 3 || restLen >= reqRest)) {
+        const firstMl = histEndedOnLeave ? 5 : 0;
+        if (lastIdx === 3 || initLv >= 2) {
+          for (let ns = 0; ns < 3; ns++) {
+            startEdges.push({ act: ns, nextState: enc(1, ns, firstMl, 0, 0, 0, 0), pen: 0, softPen: 0 });
+          }
+        } else if (initLv === 1) {
+          const ns = NEXT_SH[lastIdx];
+          startEdges.push({ act: ns, nextState: enc(1, ns, firstMl, 0, 0, 0, 0), pen: 0, softPen: 0 });
+          startEdges.push({ act: lastIdx, nextState: enc(1, lastIdx, firstMl, 0, 0, 0, 0), pen: 0, softPen: 0 });
+        } else {
+          const ns = NEXT_SH[lastIdx];
+          startEdges.push({ act: ns, nextState: enc(1, ns, firstMl, 0, 0, 0, 0), pen: 0, softPen: 0 });
+          if (allowEmergencyRotation && (!emergencyDayMask || emergencyDayMask[0])) {
+            for (let alt = 0; alt < 3; alt++) {
+              if (alt === ns) continue;
+              if (alt === lastIdx && lastIdx === 2) continue;
+              const emSoft = alt === lastIdx ? 5000 : 2500;
+              startEdges.push({ act: alt, nextState: enc(1, alt, firstMl, 0, 0, 0, 0), pen: 0, softPen: emSoft });
+            }
+          }
+        }
+      }
+    }
+  } else {
+    if (isLeave0) {
+      startEdges.push({ act: 3, nextState: enc(0, 3, 10, 0, 1, 0, 0), pen: 0, softPen: 0 });
+    } else {
+      startEdges.push({ act: 3, nextState: enc(0, 3, 10, 1, 0, 0, 0), pen: 0, softPen: 0 });
+      if (effectiveTarget >= 1) {
+        for (let ns = 0; ns < 3; ns++) {
+          startEdges.push({ act: ns, nextState: enc(1, ns, 5, 0, 0, 0, 0), pen: 0, softPen: 0 });
+        }
+      }
+    }
+  }
+
+  if (startEdges.length === 0) return emptyResult();
+
+  const activeStates: number[][] = Array.from({ length: daysCount + 1 }, () => []);
+  const seen = new Uint8Array(numStatesPerDay);
+  for (const e of startEdges) {
+    if (!seen[e.nextState]) {
+      seen[e.nextState] = 1;
+      activeStates[1].push(e.nextState);
+    }
+  }
+
+  const trAct = new Int8Array(12);
+  const trNext = new Int32Array(12);
+  const trPen = new Float32Array(12);
+  const trSoft = new Float32Array(12);
+
+  const fillTransitions = (d: number, state: number): number => {
+    let cnt = 0;
+    const pushTr = (act: number, nextState: number, pen: number, softPen: number) => {
+      trAct[cnt] = act;
+      trNext[cnt] = nextState;
+      trPen[cnt] = pen;
+      trSoft[cnt] = softPen;
+      cnt++;
+    };
+
+    const r4 = state % r4Stride;
+    const t0 = (state - r4) / r4Stride;
+    const s3 = t0 % s3Stride;
+    const t1 = (t0 - s3) / s3Stride;
+    const lv = t1 % 3;
+    const t2 = (t1 - lv) / 3;
+    const offS = t2 % 5;
+    const t3 = (t2 - offS) / 5;
+    const ml = t3 % 14;
+    const t4 = (t3 - ml) / 14;
+    const sh = t4 % 4;
+    const w = (t4 - sh) / 4;
+
+    const isLeaveD = Boolean(leaveMask[d]);
+    const prevWasLeave = Boolean(leaveMask[d - 1]);
+
+    if (isLeaveD) {
+      if (ml < 10) {
+        pushTr(3, enc(w, sh, 10, 0, 1, s3, r4), 0, 0);
+      } else {
+        const nextMl = Math.min(13, ml + 1);
+        pushTr(3, enc(w, sh, nextMl, 0, Math.min(2, lv + 1), s3, r4), 0, 0);
+      }
+      return cnt;
+    }
+
+    if (ml < 10) {
+      const isUnb = ml >= 5;
+      const len = isUnb ? ml - 4 : ml + 1;
+      if (len < 5 && w + 1 <= effectiveTarget) {
+        pushTr(sh, enc(w + 1, sh, ml + 1, 0, 0, s3, r4), 0, 0);
+      }
+      if (len >= 4 || isUnb) {
+        pushTr(3, enc(w, sh, 10, 1, 0, s3, r4), 0, 0);
+      } else if (len === 3 && s3 < maxShort3) {
+        pushTr(3, enc(w, sh, 10, 1, 0, s3 + 1, r4), 100, 0);
+      }
+    } else {
+      const restLen = ml - 9;
+      const nextMl = Math.min(13, ml + 1);
+      if (lv > 0) {
+        pushTr(3, enc(w, sh, nextMl, 0, lv, s3, r4), 0, 0);
+      } else if (offS < maxRest) {
+        const isR4 = offS === 3 ? 1 : 0;
+        if (r4 + isR4 <= maxRest4) {
+          pushTr(3, enc(w, sh, nextMl, offS + 1, 0, s3, r4 + isR4), 0, isR4 > 0 ? 12 : 0);
+        }
+      }
+
+      const reqRest = Math.max(2, sh === 2 ? 2 : minNonNightRest);
+      if (w + 1 <= effectiveTarget && (sh === 3 || restLen >= reqRest)) {
+        const firstMl = prevWasLeave ? 5 : 0;
+        if (sh === 3 || lv >= 2) {
+          for (let ns = 0; ns < 3; ns++) {
+            pushTr(ns, enc(w + 1, ns, firstMl, 0, 0, s3, r4), 0, 0);
+          }
+        } else if (lv === 1) {
+          const ns = NEXT_SH[sh];
+          pushTr(ns, enc(w + 1, ns, firstMl, 0, 0, s3, r4), 0, 0);
+          pushTr(sh, enc(w + 1, sh, firstMl, 0, 0, s3, r4), 0, 0);
+        } else {
+          const ns = NEXT_SH[sh];
+          pushTr(ns, enc(w + 1, ns, firstMl, 0, 0, s3, r4), 0, 0);
+          if (allowEmergencyRotation && (!emergencyDayMask || emergencyDayMask[d])) {
+            for (let alt = 0; alt < 3; alt++) {
+              if (alt === ns) continue;
+              if (alt === sh && sh === 2) continue;
+              const emSoft = alt === sh ? 5000 : 2500;
+              pushTr(alt, enc(w + 1, alt, firstMl, 0, 0, s3, r4), 0, emSoft);
+            }
+          }
+        }
+      }
+    }
+    return cnt;
+  };
+
+  for (let d = 1; d < daysCount; d++) {
+    seen.fill(0);
+    const statesD = activeStates[d];
+    const nextList = activeStates[d + 1];
+    for (let si = 0; si < statesD.length; si++) {
+      const cnt = fillTransitions(d, statesD[si]);
+      for (let ti = 0; ti < cnt; ti++) {
+        const ns = trNext[ti];
+        if (!seen[ns]) {
+          seen[ns] = 1;
+          nextList.push(ns);
+        }
+      }
+    }
+  }
+
+  const reachNext = new Int32Array(numStatesPerDay).fill(-1);
+  let termIdx = 0;
+  for (const st of activeStates[daysCount]) {
+    const r4 = st % r4Stride;
+    const t0 = (st - r4) / r4Stride;
+    const s3 = t0 % s3Stride;
+    const t1 = (t0 - s3) / s3Stride;
+    const lv = t1 % 3;
+    const t2 = (t1 - lv) / 3;
+    const offS = t2 % 5;
+    const t3 = (t2 - offS) / 5;
+    const ml = t3 % 14;
+    const t4 = (t3 - ml) / 14;
+    const sh = t4 % 4;
+    const w = (t4 - sh) / 4;
+    if (w === effectiveTarget) {
+      reachNext[st] = termIdx++;
+    }
+  }
+  if (termIdx === 0) return emptyResult();
 
   let maxNodes = 1;
   const cAct: Int8Array[] = new Array(daysCount);
@@ -317,47 +685,83 @@ export function buildStage3EmpDag(
   const dayPens: Float32Array[] = new Array(daysCount);
   const daySoftPens: Float32Array[] = new Array(daysCount);
 
-  for (let d = 0; d < daysCount; d++) {
-    const layer = layers[d];
-    const len = layer.length;
-    if (len > maxNodes) maxNodes = len;
-    cAct[d] = new Int8Array(len);
-    cNext[d] = new Int32Array(len);
+  const reachCur = new Int32Array(numStatesPerDay);
+  let capEdges = 4096;
+  let bufAct = new Int8Array(capEdges);
+  let bufNext = new Int32Array(capEdges);
+  let bufPen = new Float32Array(capEdges);
+  let bufSoft = new Float32Array(capEdges);
 
-    const offsets = new Int32Array(len + 1);
-    let totalEdges = 0;
-    for (let u = 0; u < len; u++) {
-      offsets[u] = totalEdges;
-      totalEdges += layer[u].length;
+  for (let d = daysCount - 1; d >= 1; d--) {
+    reachCur.fill(-1);
+    const statesD = activeStates[d];
+    const needCap = statesD.length * 8 + 16;
+    if (needCap > capEdges) {
+      capEdges = needCap * 2;
+      bufAct = new Int8Array(capEdges);
+      bufNext = new Int32Array(capEdges);
+      bufPen = new Float32Array(capEdges);
+      bufSoft = new Float32Array(capEdges);
     }
-    offsets[len] = totalEdges;
+    const tmpOffsets = new Int32Array(statesD.length + 1);
+    let nodeCount = 0;
+    let edgeCount = 0;
 
-    const acts = new Int8Array(totalEdges);
-    const nexts = new Int32Array(totalEdges);
-    const pens = new Float32Array(totalEdges);
-    const softPens = new Float32Array(totalEdges);
-    let idx = 0;
-    for (let u = 0; u < len; u++) {
-      const edges = layer[u];
-      for (let ei = 0; ei < edges.length; ei++) {
-        const edge = edges[ei];
-        acts[idx] = edge.act;
-        nexts[idx] = edge.nextNode;
-        pens[idx] = edge.pen;
-        softPens[idx] = edge.softPen;
-        idx++;
+    for (let si = 0; si < statesD.length; si++) {
+      const st = statesD[si];
+      const cnt = fillTransitions(d, st);
+      const edgeStart = edgeCount;
+      for (let ti = 0; ti < cnt; ti++) {
+        const nxtIdx = reachNext[trNext[ti]];
+        if (nxtIdx !== -1) {
+          bufAct[edgeCount] = trAct[ti];
+          bufNext[edgeCount] = nxtIdx;
+          bufPen[edgeCount] = trPen[ti];
+          bufSoft[edgeCount] = trSoft[ti];
+          edgeCount++;
+        }
+      }
+      if (edgeCount > edgeStart) {
+        tmpOffsets[nodeCount] = edgeStart;
+        reachCur[st] = nodeCount;
+        nodeCount++;
       }
     }
+    if (nodeCount === 0) return emptyResult();
+    tmpOffsets[nodeCount] = edgeCount;
+    if (nodeCount > maxNodes) maxNodes = nodeCount;
 
-    dayOffsets[d] = offsets;
-    dayActs[d] = acts;
-    dayNexts[d] = nexts;
-    dayPens[d] = pens;
-    daySoftPens[d] = softPens;
+    cAct[d] = new Int8Array(nodeCount);
+    cNext[d] = new Int32Array(nodeCount);
+    dayOffsets[d] = tmpOffsets.slice(0, nodeCount + 1);
+    dayActs[d] = bufAct.slice(0, edgeCount);
+    dayNexts[d] = bufNext.slice(0, edgeCount);
+    dayPens[d] = bufPen.slice(0, edgeCount);
+    daySoftPens[d] = bufSoft.slice(0, edgeCount);
+    reachNext.set(reachCur);
   }
 
+  let rootEdgeCount = 0;
+  for (const e of startEdges) {
+    const nxtIdx = reachNext[e.nextState];
+    if (nxtIdx !== -1) {
+      bufAct[rootEdgeCount] = e.act;
+      bufNext[rootEdgeCount] = nxtIdx;
+      bufPen[rootEdgeCount] = e.pen;
+      bufSoft[rootEdgeCount] = e.softPen;
+      rootEdgeCount++;
+    }
+  }
+  if (rootEdgeCount === 0) return emptyResult();
+  cAct[0] = new Int8Array(1);
+  cNext[0] = new Int32Array(1);
+  dayOffsets[0] = new Int32Array([0, rootEdgeCount]);
+  dayActs[0] = bufAct.slice(0, rootEdgeCount);
+  dayNexts[0] = bufNext.slice(0, rootEdgeCount);
+  dayPens[0] = bufPen.slice(0, rootEdgeCount);
+  daySoftPens[0] = bufSoft.slice(0, rootEdgeCount);
+
   return {
-    layers,
     feasible: true,
     maxNodes,
     cAct,

@@ -15,12 +15,15 @@ export interface MilpWeights {
   rest4: number;
   short3: number;
   n3: number;
+  emRot: number;
+  emRep: number;
   gap: number;
 }
 
 /**
- * 'tier'  : strict lexicographic Tier 0 < 1 < 2 < 3 (each weight exceeds the max total of all lower ones).
- * 'count' : short3 and n3 cost the same (minimizes total relaxations across Tier 1 & 2), while gap stays last resort.
+ * 'tier'  : strict lexicographic Tier 0 < 1 < 2 < 3 < 5 (each weight exceeds the max total of all lower ones).
+ * 'count' : minimizes total relaxations equally (with light tie-break preferring short3/n3 over emergency rotation,
+ *           and emergency rotation over repeat shift), while gap stays higher priority to avoid understaffing.
  */
 export function deriveMilpWeights(
   mode: MilpWeightMode,
@@ -31,15 +34,21 @@ export function deriveMilpWeights(
 ): MilpWeights {
   const rest4Max = rotCount * maxRest4PerEmp;
   const short3Max = rotCount * maxShort3PerEmp;
+  const R = rest4Max + 1;
   const rest4 = 1;
-  const short3 = rest4Max + 1;
   if (mode === 'count') {
-    const gap = short3 * (short3Max + daysCount) + rest4Max + 1;
-    return { rest4, short3, n3: short3, gap };
+    const base = 64 * R;
+    const emRot = base + R;
+    const emRep = base + 2 * R;
+    const gap = emRep * (rotCount * daysCount + 1) + R;
+    return { rest4, short3: base, n3: base, emRot, emRep, gap };
   }
-  const n3 = short3 * short3Max + rest4Max + 1;
-  const gap = n3 * daysCount + short3 * short3Max + rest4Max + 1;
-  return { rest4, short3, n3, gap };
+  const short3 = R;
+  const n3 = short3 * short3Max + R;
+  const gap = n3 * daysCount + short3 * short3Max + R;
+  const emRot = gap * (daysCount * 2 + 1) + R;
+  const emRep = emRot + gap * (daysCount * 2 + 1);
+  return { rest4, short3, n3, emRot, emRep, gap };
 }
 
 export interface BuildLpInput {
@@ -121,11 +130,17 @@ export function buildRosterLp(input: BuildLpInput): BuiltLp {
 
           if (pens[ei] >= 90 && pens[ei] <= 110) {
             relaxParts.push(fmtTerm(weights.short3, name));
-            relaxCoefs[name] = weights.short3;
+            relaxCoefs[name] = (relaxCoefs[name] ?? 0) + weights.short3;
           }
-          if (softs[ei] > 0) {
+          if (softs[ei] > 0 && softs[ei] < 100) {
             rest4Parts.push(fmtTerm(weights.rest4, name));
             rest4Vars.push(name);
+          } else if (softs[ei] >= 2000 && softs[ei] < 4000) {
+            relaxParts.push(fmtTerm(weights.emRot, name));
+            relaxCoefs[name] = (relaxCoefs[name] ?? 0) + weights.emRot;
+          } else if (softs[ei] >= 4000) {
+            relaxParts.push(fmtTerm(weights.emRep, name));
+            relaxCoefs[name] = (relaxCoefs[name] ?? 0) + weights.emRep;
           }
           if (extraEdgeCost && phase === 2) {
             const c = extraEdgeCost(e, d, act);
