@@ -3,7 +3,7 @@ import type React from 'react';
 import { useEffect, useMemo, useRef, useState, useCallback, Suspense, lazy } from 'react';
 import { BarChart3, Calendar as CalendarIcon, Check, ChevronLeft, ChevronRight, ChevronDown, Moon, Search, Settings2, Sun, Users, Wallet, CheckSquare, Plus, Trash2, Bell, AlertTriangle, Edit2, X, UploadCloud, Loader2, Cloud, ShieldCheck, LogOut, Lock, ArrowLeftRight, Save, Sparkles, RotateCcw, CheckCircle2, AlertCircle, Send, CalendarRange, Eye } from 'lucide-react';
 import type { RosterData, ShiftEvent } from './types';
-import { parseRoster, mergeRosters } from './parser';
+import { parseRoster, mergeRosters, remapRosterYear } from './parser';
 import { isRemovedEmployee } from './authConfig';
 
 const ScheduleBuilderTab = lazy(() => import('./ScheduleBuilderTab'));
@@ -2238,9 +2238,27 @@ export default function App() {
                           <div className="rounded-xl bg-zinc-950/5 p-3.5 dark:bg-white/5 space-y-2 border border-zinc-950/5 dark:border-white/5 text-[13px]">
                             <div className="flex items-center justify-between">
                               <span className="text-zinc-400">Detected Period:</span>
-                              <span className="font-semibold text-blue-500">
-                                {new Intl.DateTimeFormat('en', { month: 'long', year: 'numeric' }).format(new Date(parsedPreview.year, parsedPreview.month))}
-                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setParsedPreview(remapRosterYear(parsedPreview, parsedPreview.year - 1))}
+                                  aria-label="Previous year"
+                                  className="rounded-md p-0.5 text-zinc-400 hover:bg-zinc-950/10 hover:text-zinc-700 dark:hover:bg-white/10 dark:hover:text-zinc-200 transition-colors cursor-pointer"
+                                >
+                                  <ChevronLeft className="size-3.5" />
+                                </button>
+                                <span className="font-semibold text-blue-500">
+                                  {new Intl.DateTimeFormat('en', { month: 'long', year: 'numeric' }).format(new Date(parsedPreview.year, parsedPreview.month))}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setParsedPreview(remapRosterYear(parsedPreview, parsedPreview.year + 1))}
+                                  aria-label="Next year"
+                                  className="rounded-md p-0.5 text-zinc-400 hover:bg-zinc-950/10 hover:text-zinc-700 dark:hover:bg-white/10 dark:hover:text-zinc-200 transition-colors cursor-pointer"
+                                >
+                                  <ChevronRight className="size-3.5" />
+                                </button>
+                              </div>
                             </div>
                             <div className="flex items-center justify-between">
                               <span className="text-zinc-400">Employees Found:</span>

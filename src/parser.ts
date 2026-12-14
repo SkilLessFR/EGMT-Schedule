@@ -3,15 +3,21 @@ import type { RosterData, ShiftEvent } from './types';
 import { isRemovedEmployee } from './authConfig';
 
 const monthNames = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
-const dateHeaderPattern = /^\s*(\d{1,2})\s*[-\s/]\s*([A-Za-z]{3,})\b/;
+const dateHeaderPattern = /^\s*(\d{1,2})\s*[-\s/]\s*([A-Za-z]{3,})(?:\s*[-\s/]\s*(\d{2}|\d{4}))?\b/;
 const knownShiftCodes = new Set(['MID', 'OFF', 'ABS', 'AD', 'M', 'A', 'N', 'H8']);
 
+interface HeaderDateToken {
+  index: number;
+  day: number;
+  monthIndex: number;
+  explicitYear?: number;
+}
 
 function toIso(date: Date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
-function parseHeaderDate(text: string, year: number): Date | null {
+function parseHeaderToken(text: string): Omit<HeaderDateToken, 'index'> | null {
   const match = text.match(dateHeaderPattern);
   if (!match) return null;
 
@@ -19,10 +25,35 @@ function parseHeaderDate(text: string, year: number): Date | null {
   const monthIndex = monthNames.findIndex((month) => match[2].toLowerCase().startsWith(month));
   if (monthIndex < 0 || day < 1 || day > 31) return null;
 
-  const date = new Date(year, monthIndex, day);
-  if (date.getMonth() !== monthIndex || date.getDate() !== day) return null;
+  let explicitYear: number | undefined;
+  if (match[3]) {
+    const rawYear = Number(match[3]);
+    explicitYear = match[3].length === 2 ? 2000 + rawYear : rawYear;
+  }
 
-  return date;
+  return { day, monthIndex, explicitYear };
+}
+
+function extractYearFromText(text: string): number | null {
+  const match = text.match(/(?:^|[^0-9])(20\d{2})(?:[^0-9]|$)/);
+  return match ? Number(match[1]) : null;
+}
+
+function inferClosestYear(month: number, referenceDate = new Date()): number {
+  const currentYear = referenceDate.getFullYear();
+  const currentMonth = referenceDate.getMonth();
+  let bestYear = currentYear;
+  let bestDistance = Math.abs(month - currentMonth);
+
+  for (const candidateYear of [currentYear - 1, currentYear + 1]) {
+    const distance = Math.abs((candidateYear - currentYear) * 12 + (month - currentMonth));
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      bestYear = candidateYear;
+    }
+  }
+
+  return bestYear;
 }
 
 function cellText(xlsx: typeof import('xlsx'), sheet: XLSX.WorkSheet, rowIndex: number, columnIndex: number) {
@@ -76,39 +107,52 @@ function inferEmployeeColumn(xlsx: typeof import('xlsx'), sheet: XLSX.WorkSheet,
 export async function parseRoster(file: File): Promise<RosterData> {
   const XLSX = await import('xlsx');
   const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: false });
-  const sheet = workbook.Sheets[workbook.SheetNames[0]];
+  const sheetName = workbook.SheetNames[0];
+  const sheet = workbook.Sheets[sheetName];
   const range = XLSX.utils.decode_range(sheet['!ref'] ?? 'A1:A1');
-  const currentYear = new Date().getFullYear();
 
   let headerRow = -1;
-  let dateColumns: RosterData['dateColumns'] = [];
+  let headerTokens: HeaderDateToken[] = [];
 
   for (let rowIndex = range.s.r; rowIndex <= Math.min(range.e.r, range.s.r + 11); rowIndex += 1) {
-    const detected: RosterData['dateColumns'] = [];
+    const detected: HeaderDateToken[] = [];
 
     for (let columnIndex = range.s.c; columnIndex <= range.e.c; columnIndex += 1) {
-      const date = parseHeaderDate(cellText(XLSX, sheet, rowIndex, columnIndex), currentYear);
-      if (date) detected.push({ index: columnIndex, date, isoDate: toIso(date) });
+      const token = parseHeaderToken(cellText(XLSX, sheet, rowIndex, columnIndex));
+      if (token) detected.push({ index: columnIndex, ...token });
     }
 
     if (detected.length >= 3) {
       headerRow = rowIndex;
-      dateColumns = detected;
+      headerTokens = detected;
       break;
     }
   }
 
-  if (headerRow < 0 || dateColumns.length === 0) throw new Error('Could not find the date header row. Make sure the top row contains dates like 1-Jul, 2-Jul, etc.');
+  if (headerRow < 0 || headerTokens.length === 0) throw new Error('Could not find the date header row. Make sure the top row contains dates like 1-Jul, 2-Jul, etc.');
 
-  const monthCounts = dateColumns.reduce<Record<number, number>>((acc, column) => {
-    acc[column.date.getMonth()] = (acc[column.date.getMonth()] ?? 0) + 1;
+  const monthCounts = headerTokens.reduce<Record<number, number>>((acc, token) => {
+    acc[token.monthIndex] = (acc[token.monthIndex] ?? 0) + 1;
     return acc;
   }, {});
   const month = Number(Object.entries(monthCounts).sort((a, b) => b[1] - a[1])[0][0]);
-  const year = dateColumns.find((column) => column.date.getMonth() === month)?.date.getFullYear() ?? currentYear;
+  const year =
+    headerTokens.find((token) => token.monthIndex === month && token.explicitYear !== undefined)?.explicitYear ??
+    extractYearFromText(file.name) ??
+    extractYearFromText(sheetName) ??
+    inferClosestYear(month);
 
   // Keep only date columns belonging to the primary month/year so template padding columns do not bleed across months
-  dateColumns = dateColumns.filter((col) => col.date.getMonth() === month && col.date.getFullYear() === year);
+  const dateColumns: RosterData['dateColumns'] = [];
+  for (const token of headerTokens) {
+    const tokenYear = token.explicitYear ?? year;
+    if (token.monthIndex !== month || tokenYear !== year) continue;
+    const date = new Date(tokenYear, token.monthIndex, token.day);
+    if (date.getMonth() !== token.monthIndex || date.getDate() !== token.day) continue;
+    dateColumns.push({ index: token.index, date, isoDate: toIso(date) });
+  }
+
+  if (dateColumns.length === 0) throw new Error('Could not resolve valid dates for the detected schedule month.');
 
   const employeeCol = inferEmployeeColumn(XLSX, sheet, range, headerRow, dateColumns);
 
@@ -134,6 +178,39 @@ export async function parseRoster(file: File): Promise<RosterData> {
   if (!employees.length) throw new Error('No employee rows were found below the date header.');
 
   return { month, year, employees, rows: parsedRows, dateColumns, fileName: file.name };
+}
+
+export function remapRosterYear(roster: RosterData, newYear: number): RosterData {
+  if (roster.year === newYear) return roster;
+
+  const isoRemap = new Map<string, string>();
+  const dateColumns: RosterData['dateColumns'] = [];
+
+  for (const col of roster.dateColumns) {
+    const day = col.date.getDate();
+    const updatedDate = new Date(newYear, roster.month, day);
+    if (updatedDate.getMonth() !== roster.month || updatedDate.getDate() !== day) continue;
+    const newIso = toIso(updatedDate);
+    isoRemap.set(col.isoDate, newIso);
+    dateColumns.push({ index: col.index, date: updatedDate, isoDate: newIso });
+  }
+
+  const rows: RosterData['rows'] = {};
+  for (const [emp, empShifts] of Object.entries(roster.rows)) {
+    const updatedShifts: Record<string, string> = {};
+    for (const [oldIso, shift] of Object.entries(empShifts)) {
+      const newIso = isoRemap.get(oldIso);
+      if (newIso) updatedShifts[newIso] = shift;
+    }
+    rows[emp] = updatedShifts;
+  }
+
+  return {
+    ...roster,
+    year: newYear,
+    dateColumns,
+    rows,
+  };
 }
 
 export function eventsForEmployee(roster: RosterData, employee: string): ShiftEvent[] {

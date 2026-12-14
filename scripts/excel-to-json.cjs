@@ -4,7 +4,7 @@ const path = require('node:path');
 const XLSX = require('xlsx');
 
 const monthNames = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
-const dateHeaderPattern = /^\s*(\d{1,2})\s*[-\s/]\s*([A-Za-z]{3,})\b/;
+const dateHeaderPattern = /^\s*(\d{1,2})\s*[-\s/]\s*([A-Za-z]{3,})(?:\s*[-\s/]\s*(\d{2}|\d{4}))?\b/;
 const knownShiftCodes = new Set(['MID', 'OFF', 'M', 'A', 'N', 'H8']);
 
 
@@ -17,7 +17,7 @@ function maxIsoDate(dateColumns) {
     ''
   );
 }
-function parseHeaderDate(text, year) {
+function parseHeaderToken(text) {
   const match = text.match(dateHeaderPattern);
   if (!match) return null;
 
@@ -25,10 +25,33 @@ function parseHeaderDate(text, year) {
   const monthIndex = monthNames.findIndex((month) => match[2].toLowerCase().startsWith(month));
   if (monthIndex < 0 || day < 1 || day > 31) return null;
 
-  const date = new Date(year, monthIndex, day);
-  if (date.getMonth() !== monthIndex || date.getDate() !== day) return null;
+  let explicitYear;
+  if (match[3]) {
+    const rawYear = Number(match[3]);
+    explicitYear = match[3].length === 2 ? 2000 + rawYear : rawYear;
+  }
 
-  return date;
+  return { day, monthIndex, explicitYear };
+}
+function extractYearFromText(text) {
+  const match = String(text ?? '').match(/(?:^|[^0-9])(20\d{2})(?:[^0-9]|$)/);
+  return match ? Number(match[1]) : null;
+}
+function inferClosestYear(month, referenceDate = new Date()) {
+  const currentYear = referenceDate.getFullYear();
+  const currentMonth = referenceDate.getMonth();
+  let bestYear = currentYear;
+  let bestDistance = Math.abs(month - currentMonth);
+
+  for (const candidateYear of [currentYear - 1, currentYear + 1]) {
+    const distance = Math.abs((candidateYear - currentYear) * 12 + (month - currentMonth));
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      bestYear = candidateYear;
+    }
+  }
+
+  return bestYear;
 }
 function cellText(sheet, rowIndex, columnIndex) {
   const cell = sheet[XLSX.utils.encode_cell({ r: rowIndex, c: columnIndex })];
@@ -72,40 +95,53 @@ function inferEmployeeColumn(sheet, range, headerRow, dateColumns) {
 
   return bestColumn;
 }
-function parseWorkbook(workbook) {
-  const sheet = workbook.Sheets[workbook.SheetNames[0]];
+function parseWorkbook(workbook, fileName = '') {
+  const sheetName = workbook.SheetNames[0];
+  const sheet = workbook.Sheets[sheetName];
   const range = XLSX.utils.decode_range(sheet['!ref'] ?? 'A1:A1');
-  const currentYear = new Date().getFullYear();
 
   let headerRow = -1;
-  let dateColumns = [];
+  let headerTokens = [];
 
   for (let rowIndex = range.s.r; rowIndex <= Math.min(range.e.r, range.s.r + 11); rowIndex += 1) {
     const detected = [];
 
     for (let columnIndex = range.s.c; columnIndex <= range.e.c; columnIndex += 1) {
-      const date = parseHeaderDate(cellText(sheet, rowIndex, columnIndex), currentYear);
-      if (date) detected.push({ index: columnIndex, date, isoDate: toIso(date) });
+      const token = parseHeaderToken(cellText(sheet, rowIndex, columnIndex));
+      if (token) detected.push({ index: columnIndex, ...token });
     }
 
     if (detected.length >= 3) {
       headerRow = rowIndex;
-      dateColumns = detected;
+      headerTokens = detected;
       break;
     }
   }
 
-  if (headerRow < 0 || dateColumns.length === 0) throw new Error('Could not find the date header row. Make sure the top row contains dates like 1-Jul, 2-Jul, etc.');
+  if (headerRow < 0 || headerTokens.length === 0) throw new Error('Could not find the date header row. Make sure the top row contains dates like 1-Jul, 2-Jul, etc.');
 
-  const monthCounts = dateColumns.reduce((acc, column) => {
-    acc[column.date.getMonth()] = (acc[column.date.getMonth()] ?? 0) + 1;
+  const monthCounts = headerTokens.reduce((acc, token) => {
+    acc[token.monthIndex] = (acc[token.monthIndex] ?? 0) + 1;
     return acc;
   }, {});
   const month = Number(Object.entries(monthCounts).sort((a, b) => b[1] - a[1])[0][0]);
-  const year = dateColumns.find((column) => column.date.getMonth() === month)?.date.getFullYear() ?? currentYear;
+  const year =
+    headerTokens.find((token) => token.monthIndex === month && token.explicitYear !== undefined)?.explicitYear ??
+    extractYearFromText(fileName) ??
+    extractYearFromText(sheetName) ??
+    inferClosestYear(month);
 
   // Filter date columns to primary month/year so preview/padding columns don't bleed across months
-  dateColumns = dateColumns.filter((col) => col.date.getMonth() === month && col.date.getFullYear() === year);
+  const dateColumns = [];
+  for (const token of headerTokens) {
+    const tokenYear = token.explicitYear ?? year;
+    if (token.monthIndex !== month || tokenYear !== year) continue;
+    const date = new Date(tokenYear, token.monthIndex, token.day);
+    if (date.getMonth() !== token.monthIndex || date.getDate() !== token.day) continue;
+    dateColumns.push({ index: token.index, date, isoDate: toIso(date) });
+  }
+
+  if (dateColumns.length === 0) throw new Error('Could not resolve valid dates for the detected schedule month.');
 
   const employeeCol = inferEmployeeColumn(sheet, range, headerRow, dateColumns);
   const employees = [];
@@ -145,8 +181,8 @@ if (!input) {
 }
 
 const workbook = XLSX.readFile(input, { cellDates: false });
-const newSchedule = parseWorkbook(workbook);
 const currentFileName = path.basename(input);
+const newSchedule = parseWorkbook(workbook, currentFileName);
 
 const output = path.resolve('public/schedule.json');
 fs.mkdirSync(path.dirname(output), { recursive: true });
