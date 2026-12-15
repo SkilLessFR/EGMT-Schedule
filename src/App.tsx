@@ -1,7 +1,7 @@
 // App.tsx
 import type React from 'react';
 import { useEffect, useMemo, useRef, useState, useCallback, Suspense, lazy } from 'react';
-import { BarChart3, Calendar as CalendarIcon, Check, ChevronLeft, ChevronRight, ChevronDown, Moon, Search, Settings2, Sun, Users, Wallet, CheckSquare, Plus, Trash2, Bell, AlertTriangle, Edit2, X, UploadCloud, Loader2, Cloud, ShieldCheck, LogOut, Lock, ArrowLeftRight, Save, Sparkles, RotateCcw, CheckCircle2, AlertCircle, Send, CalendarRange, Eye } from 'lucide-react';
+import { BarChart3, Calendar as CalendarIcon, Check, ChevronLeft, ChevronRight, ChevronDown, Moon, Search, Settings2, Sun, Users, Wallet, CheckSquare, Plus, Trash2, Bell, AlertTriangle, Edit2, X, UploadCloud, Loader2, Cloud, ShieldCheck, LogOut, Lock, ArrowLeftRight, Save, Sparkles, RotateCcw, CheckCircle2, AlertCircle, Send, CalendarRange, Eye, Heart } from 'lucide-react';
 import type { RosterData, ShiftEvent } from './types';
 import { parseRoster, mergeRosters, remapRosterYear } from './parser';
 import { isRemovedEmployee } from './authConfig';
@@ -17,12 +17,14 @@ import {
   GLASS_CARD,
   GLASS_NAV,
   findShiftTransformationPreview,
+  findGfAlignmentTransformationPreview,
   shiftLabel,
   initials,
   isEmployeeOnShift,
   isNationalHoliday,
   ONLY_ON_SHIFT_NOTIFS_KEY,
 } from './scheduleUtils';
+import { parseGirlfriendScheduleImage, type ParsedGfShift } from './gfScheduleParser';
 import DayDetailsModal, { type SwapPreviewRequest } from './DayDetailsModal';
 import AuthPinModal from './AuthPinModal';
 import { AUTH_STORAGE_KEY, syncPushSubscriptionToKv } from './authConfig';
@@ -784,6 +786,16 @@ export default function App() {
   const [solverTargetShift, setSolverTargetShift] = useState<string>('M');
   const [solverResult, setSolverResult] = useState<ReturnType<typeof findShiftTransformationPreview> | null>(null);
   const [solverSimulationVariant, setSolverSimulationVariant] = useState(0);
+  const gfSolverFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [solverGfSchedule, setSolverGfSchedule] = useState<{
+    shiftsByDate: Record<string, ParsedGfShift>;
+    fileName: string;
+    confidence: 'high' | 'medium' | 'low';
+    coloredDaysCount: number;
+  } | null>(null);
+  const [isParsingGfSolver, setIsParsingGfSolver] = useState(false);
+  const [solverGfError, setSolverGfError] = useState<string | null>(null);
+  const [isSolving, setIsSolving] = useState(false);
   const [swapPreview, setSwapPreview] = useState<{
     roster: RosterData;
     requester: string;
@@ -1437,7 +1449,7 @@ export default function App() {
                       <label className="block text-[10px] font-bold uppercase tracking-wider text-zinc-400 mb-2">
                         Desired Shift To Work
                       </label>
-                      <div className="grid grid-cols-3 gap-1.5">
+                      <div className={`grid ${isAlexandruStoian ? 'grid-cols-4' : 'grid-cols-3'} gap-1.5`}>
                         {[
                           { code: 'M', label: 'Morning' },
                           { code: 'A', label: 'Afternoon' },
@@ -1463,35 +1475,171 @@ export default function App() {
                             </button>
                           );
                         })}
+                        {isAlexandruStoian && (
+                          <>
+                            <input
+                              ref={gfSolverFileInputRef}
+                              type="file"
+                              accept="image/*"
+                              className="hidden"
+                              onChange={async (e) => {
+                                const file = e.target.files?.[0];
+                                e.target.value = '';
+                                if (!file) return;
+                                setIsParsingGfSolver(true);
+                                setSolverGfError(null);
+                                try {
+                                  const parsed = await parseGirlfriendScheduleImage(file, currentYear, currentMonth);
+                                  setSolverGfSchedule({
+                                    shiftsByDate: parsed.shiftsByDate,
+                                    fileName: file.name,
+                                    confidence: parsed.confidence,
+                                    coloredDaysCount: parsed.coloredDaysCount,
+                                  });
+                                  setSolverTargetShift('GF');
+                                  setSolverSimulationVariant(0);
+                                  if (roster && selectedEmployee) {
+                                    setSolverResult(
+                                      findGfAlignmentTransformationPreview(
+                                        roster,
+                                        selectedEmployee,
+                                        parsed.shiftsByDate,
+                                        currentMonth,
+                                        currentYear,
+                                        0,
+                                      ),
+                                    );
+                                  }
+                                } catch (err) {
+                                  setSolverGfError(err instanceof Error ? err.message : 'Failed to parse GF schedule image.');
+                                } finally {
+                                  setIsParsingGfSolver(false);
+                                }
+                              }}
+                            />
+                            <button
+                              type="button"
+                              disabled={isParsingGfSolver}
+                              onClick={() => {
+                                setSolverTargetShift('GF');
+                                setSolverGfError(null);
+                                gfSolverFileInputRef.current?.click();
+                              }}
+                              className={`flex flex-col items-center justify-center py-2 px-1 rounded-xl text-center transition-all cursor-pointer ${
+                                solverTargetShift === 'GF'
+                                  ? 'bg-pink-500 text-white font-bold shadow-md shadow-pink-500/20 scale-[1.02]'
+                                  : 'bg-pink-500/10 dark:bg-pink-500/15 text-pink-600 dark:text-pink-300 hover:bg-pink-500/20'
+                              }`}
+                              title="Upload her schedule screenshot to calculate shift changes matching her shifts"
+                            >
+                              {isParsingGfSolver ? (
+                                <Loader2 className="size-3.5 animate-spin" />
+                              ) : (
+                                <Heart className="size-3.5" />
+                              )}
+                              <span className="mt-1 text-[10px] font-bold leading-tight truncate">
+                                {isParsingGfSolver ? 'Reading...' : 'GF Schedule'}
+                              </span>
+                            </button>
+                          </>
+                        )}
                       </div>
+
+                      {isAlexandruStoian && solverTargetShift === 'GF' && (solverGfSchedule || solverGfError) && (
+                        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-pink-500/25 bg-pink-500/10 px-3 py-2 text-[11px]">
+                          {solverGfError ? (
+                            <span className="text-rose-600 dark:text-rose-400 font-medium">{solverGfError}</span>
+                          ) : solverGfSchedule ? (
+                            <>
+                              <span className="text-pink-700 dark:text-pink-300 font-medium truncate">
+                                <Heart className="inline size-3 mr-1 -mt-0.5" />
+                                {solverGfSchedule.fileName} · {solverGfSchedule.confidence} confidence
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => gfSolverFileInputRef.current?.click()}
+                                className="shrink-0 rounded-lg bg-pink-500/20 px-2 py-0.5 font-bold text-pink-700 dark:text-pink-200 hover:bg-pink-500/30 transition-colors cursor-pointer"
+                              >
+                                Re-upload
+                              </button>
+                            </>
+                          ) : null}
+                        </div>
+                      )}
                     </div>
 
                     <div className="border-t border-zinc-950/5 dark:border-white/5 pt-3 flex items-center gap-2">
                       <button
                         type="button"
+                        disabled={isSolving}
                         onClick={() => {
-                          if (!roster || !selectedEmployee) return;
+                          if (!roster || !selectedEmployee || isSolving) return;
+                          if (solverTargetShift === 'GF' && !solverGfSchedule) {
+                            gfSolverFileInputRef.current?.click();
+                            return;
+                          }
+                          setIsSolving(true);
                           setSolverSimulationVariant(0);
-                          setSolverResult(findShiftTransformationPreview(roster, selectedEmployee, solverTargetShift, currentMonth, currentYear, 0));
+                          setTimeout(() => {
+                            try {
+                              if (solverTargetShift === 'GF' && solverGfSchedule) {
+                                setSolverResult(
+                                  findGfAlignmentTransformationPreview(
+                                    roster,
+                                    selectedEmployee,
+                                    solverGfSchedule.shiftsByDate,
+                                    currentMonth,
+                                    currentYear,
+                                    0,
+                                  ),
+                                );
+                              } else {
+                                setSolverResult(findShiftTransformationPreview(roster, selectedEmployee, solverTargetShift, currentMonth, currentYear, 0));
+                              }
+                            } finally {
+                              setIsSolving(false);
+                            }
+                          }, 0);
                         }}
-                        className="flex-1 flex items-center justify-center gap-2 rounded-2xl bg-blue-500 py-3 text-[14px] font-bold text-white shadow-lg shadow-blue-500/25 active:scale-[0.98] transition-all cursor-pointer"
+                        className="flex-1 flex items-center justify-center gap-2 rounded-2xl bg-blue-500 py-3 text-[14px] font-bold text-white shadow-lg shadow-blue-500/25 active:scale-[0.98] transition-all cursor-pointer disabled:opacity-60"
                       >
-                        <Sparkles className="size-4" />
-                        Find Solution
+                        {isSolving ? <Loader2 className="size-4 animate-spin" /> : <Sparkles className="size-4" />}
+                        {isSolving ? 'Solving...' : 'Find Solution'}
                       </button>
                       {solverResult && (
                         <button
                           type="button"
+                          disabled={isSolving}
                           onClick={() => {
-                            if (!roster || !selectedEmployee) return;
+                            if (!roster || !selectedEmployee || isSolving) return;
                             const nextVariant = solverSimulationVariant + 1;
+                            setIsSolving(true);
                             setSolverSimulationVariant(nextVariant);
-                            setSolverResult(findShiftTransformationPreview(roster, selectedEmployee, solverTargetShift, currentMonth, currentYear, nextVariant));
+                            setTimeout(() => {
+                              try {
+                                if (solverTargetShift === 'GF' && solverGfSchedule) {
+                                  setSolverResult(
+                                    findGfAlignmentTransformationPreview(
+                                      roster,
+                                      selectedEmployee,
+                                      solverGfSchedule.shiftsByDate,
+                                      currentMonth,
+                                      currentYear,
+                                      nextVariant,
+                                    ),
+                                  );
+                                } else {
+                                  setSolverResult(findShiftTransformationPreview(roster, selectedEmployee, solverTargetShift, currentMonth, currentYear, nextVariant));
+                                }
+                              } finally {
+                                setIsSolving(false);
+                              }
+                            }, 0);
                           }}
-                          className="flex items-center justify-center gap-1.5 rounded-2xl border border-zinc-950/10 dark:border-white/15 px-4 py-3 text-[13px] font-bold text-zinc-700 dark:text-zinc-200 active:scale-[0.98] transition-all cursor-pointer hover:bg-zinc-950/5 dark:hover:bg-white/5"
+                          className="flex items-center justify-center gap-1.5 rounded-2xl border border-zinc-950/10 dark:border-white/15 px-4 py-3 text-[13px] font-bold text-zinc-700 dark:text-zinc-200 active:scale-[0.98] transition-all cursor-pointer hover:bg-zinc-950/5 dark:hover:bg-white/5 disabled:opacity-60"
                           title="Try alternative swap path"
                         >
-                          <RotateCcw className="size-3.5" />
+                          {isSolving ? <Loader2 className="size-3.5 animate-spin" /> : <RotateCcw className="size-3.5" />}
                           Alternative
                         </button>
                       )}
@@ -1638,6 +1786,17 @@ export default function App() {
                                     }`}
                                   >
                                     {finalShift}
+                                  </span>
+                                )}
+                                {isCurrentMonth && solverTargetShift === 'GF' && solverGfSchedule?.shiftsByDate[dayIso] && (
+                                  <span
+                                    className={`mt-0.5 text-[8px] font-semibold leading-none ${
+                                      finalShift === solverGfSchedule.shiftsByDate[dayIso]
+                                        ? 'text-emerald-600 dark:text-emerald-400'
+                                        : 'text-pink-500/80 dark:text-pink-400/80'
+                                    }`}
+                                  >
+                                    GF:{solverGfSchedule.shiftsByDate[dayIso]}
                                   </span>
                                 )}
                               </div>

@@ -1,6 +1,7 @@
 // scheduleUtils.ts
 import type { RosterData, ShiftColor, ShiftEvent } from './types';
 import type { ComplianceTier } from './scheduleTypes';
+import type { ParsedGfShift } from './gfScheduleParser';
 import { NON_ROTATING_EMPLOYEES } from './schedule/constants';
 import { buildMonthDateColumns, countLegalWorkingDaysInMonth } from './schedule/dateUtils';
 import { hasMixedBlocks } from './schedule/historyUtils';
@@ -1418,6 +1419,442 @@ export function findShiftTransformationPreview(
     finalRoster: currentRows,
     firstAttempt: undefined,
     summary: `No legal ${shiftLabel(requestedShift)} swaps (including shifted blocks or 1–2 day boundary adjustments) were found for ${employee} in this month.`,
+  };
+}
+
+export function findGfAlignmentTransformationPreview(
+  roster: RosterData,
+  employee: string,
+  gfShiftsByDate: Record<string, ParsedGfShift>,
+  month: number,
+  year: number,
+  simulationVariant: number = 0,
+): ShiftTransformationResult {
+  const monthDates = buildMonthDateColumns(year, month);
+  const targetNorm = countLegalWorkingDaysInMonth(month, year);
+
+  const cloneRows = (rows: Record<string, Record<string, string>>) => Object.fromEntries(
+    roster.employees.map((person) => [person, { ...(rows[person] ?? {}) }]),
+  ) as Record<string, Record<string, string>>;
+
+  const currentRows = cloneRows(roster.rows);
+  if (!monthDates.length || NON_ROTATING_EMPLOYEES.includes(employee)) {
+    return {
+      possible: false,
+      targetShift: 'GF',
+      swaps: [],
+      finalRoster: currentRows,
+      summary: NON_ROTATING_EMPLOYEES.includes(employee)
+        ? `${employee} is fixed staff and cannot swap rotating shifts.`
+        : `No dates were available for ${month + 1}/${year}.`,
+    };
+  }
+
+  const gfTargetDates = monthDates
+    .map((d) => d.isoDate)
+    .filter((isoDate) => Boolean(gfShiftsByDate[isoDate]));
+
+  const countGfMatches = (rows: Record<string, Record<string, string>>): number => {
+    let matched = 0;
+    for (const d of gfTargetDates) {
+      if (shiftKey(rows[employee]?.[d] ?? 'OFF') === gfShiftsByDate[d]) {
+        matched++;
+      }
+    }
+    return matched;
+  };
+
+  const totalTargetDays = gfTargetDates.length;
+  if (totalTargetDays === 0) {
+    return {
+      possible: false,
+      targetShift: 'GF',
+      swaps: [],
+      finalRoster: currentRows,
+      summary: 'No target shifts were detected in the uploaded GF schedule for this month.',
+    };
+  }
+
+  const initialMatches = countGfMatches(currentRows);
+  if (initialMatches === totalTargetDays) {
+    return {
+      possible: true,
+      targetShift: 'GF',
+      swaps: [],
+      finalRoster: currentRows,
+      summary: `All ${totalTargetDays} days in this month already match the uploaded GF schedule — no shift changes needed.`,
+    };
+  }
+
+  const baselineHard = ([0, 1, 2] as ComplianceTier[]).map((t) =>
+    countValidationHardIssues(currentRows, monthDates, roster, year, month, targetNorm, t).hard
+  );
+  const rotatingCandidates = roster.employees.filter(
+    (person) => person !== employee && !NON_ROTATING_EMPLOYEES.includes(person)
+  );
+  const isSwappable = (s: string) => s !== 'MID' && s !== 'H8' && s !== 'ABS';
+
+  const dominantShift = (shifts: string[]): string => {
+    const counts = new Map<string, number>();
+    for (const s of shifts) counts.set(s, (counts.get(s) ?? 0) + 1);
+    let best = shifts[0] ?? 'OFF';
+    let bestCount = -1;
+    for (const [s, c] of counts.entries()) {
+      if (c > bestCount) {
+        best = s;
+        bestCount = c;
+      }
+    }
+    return best;
+  };
+
+  const collectWorkingBlocks = (rows: Record<string, Record<string, string>>, person: string): Array<{ shift: string; dates: string[] }> => {
+    const blocks: Array<{ shift: string; dates: string[] }> = [];
+    let curShift: string | null = null;
+    let curDates: string[] = [];
+    for (const { isoDate } of monthDates) {
+      const s = shiftKey(rows[person]?.[isoDate] ?? 'OFF');
+      const valid = isWorkingShift(s) && s !== 'MID';
+      if (valid && s === curShift) {
+        curDates.push(isoDate);
+      } else {
+        if (curShift && curDates.length > 0) blocks.push({ shift: curShift, dates: curDates });
+        curShift = valid ? s : null;
+        curDates = valid ? [isoDate] : [];
+      }
+    }
+    if (curShift && curDates.length > 0) blocks.push({ shift: curShift, dates: curDates });
+    return blocks;
+  };
+
+  type GfMove = {
+    otherEmployee: string;
+    isoDate: string;
+    candidateIsoDate: string;
+    from: string;
+    to: string;
+    type: 'WHOLE_BLOCK' | 'PARTIAL_BLOCK' | 'DAY_ONLY';
+    tier: ComplianceTier;
+    soft: number;
+    matchGain: number;
+    touchedCount: number;
+    adjustmentNote: string;
+    resultingRows: Record<string, Record<string, string>>;
+  };
+
+  let cumulativeRows = cloneRows(currentRows);
+  const selectedSwaps: ShiftTransformationSwap[] = [];
+  const MAX_STEPS = 10;
+
+  const passesFastPersonCheck = (rows: Record<string, Record<string, string>>, person: string): boolean => {
+    let streak = 0;
+    let lastNIdx = -10;
+    const seq: string[] = [];
+    for (let i = 0; i < monthDates.length; i++) {
+      const s = shiftKey(rows[person]?.[monthDates[i].isoDate] ?? 'OFF');
+      seq.push(s);
+      if (isWorkingShift(s)) {
+        streak++;
+        if (streak > 5) return false;
+      } else {
+        streak = 0;
+      }
+      if (s === 'N') {
+        lastNIdx = i;
+      } else if ((s === 'M' || s === 'A') && i - lastNIdx <= 2) {
+        return false;
+      }
+    }
+    return !hasMixedBlocks(seq);
+  };
+
+  for (let step = 0; step < MAX_STEPS; step++) {
+    const curMatches = countGfMatches(cumulativeRows);
+    if (curMatches === totalTargetDays) break;
+
+    const moves: GfMove[] = [];
+    const seenKeys = new Set<string>();
+    const reqBlocks = collectWorkingBlocks(cumulativeRows, employee);
+    let hasTier0Move = false;
+
+    const tryRegisterMove = (
+      candidate: string,
+      resultingRows: Record<string, Record<string, string>>,
+      isoLabel: string,
+      candidateIsoDate: string,
+      fromShift: string,
+      toShift: string,
+      type: 'WHOLE_BLOCK' | 'PARTIAL_BLOCK' | 'DAY_ONLY',
+      touchedCount: number,
+      notePrefix: string,
+    ) => {
+      const key = `${candidate}|${isoLabel}|${type}`;
+      if (seenKeys.has(key)) return;
+      const newMatches = countGfMatches(resultingRows);
+      const matchGain = newMatches - curMatches;
+      if (matchGain <= 0) return;
+
+      if (!passesFastPersonCheck(resultingRows, employee) || !passesFastPersonCheck(resultingRows, candidate)) {
+        return;
+      }
+
+      let evalRes: { tier: ComplianceTier; soft: number } | null = null;
+      if (hasTier0Move) {
+        const t0 = countValidationHardIssues(
+          resultingRows, monthDates, roster, year, month, targetNorm, 0, [employee, candidate]
+        );
+        if (t0.hard <= baselineHard[0]) {
+          evalRes = { tier: 0, soft: t0.soft };
+        }
+      } else {
+        evalRes = evaluateCandidateScheduleTier(
+          resultingRows, monthDates, roster, year, month, targetNorm, baselineHard, [employee, candidate]
+        );
+      }
+      if (evalRes === null) return;
+      if (evalRes.tier === 0) hasTier0Move = true;
+
+      seenKeys.add(key);
+      moves.push({
+        otherEmployee: candidate,
+        isoDate: isoLabel,
+        candidateIsoDate,
+        from: fromShift,
+        to: toShift,
+        type,
+        tier: evalRes.tier,
+        soft: evalRes.soft,
+        matchGain,
+        touchedCount,
+        adjustmentNote: `${notePrefix} (+${matchGain} matched day${matchGain === 1 ? '' : 's'})`,
+        resultingRows,
+      });
+    };
+
+    for (const candidate of rotatingCandidates) {
+      // 1. Same-date contiguous block swaps (2..6 days)
+      for (let start = 0; start < monthDates.length; start++) {
+        const startIso = monthDates[start].isoDate;
+        const startWant = gfShiftsByDate[startIso];
+        const startEmp = shiftKey(cumulativeRows[employee]?.[startIso] ?? 'OFF');
+        const startCand = shiftKey(cumulativeRows[candidate]?.[startIso] ?? 'OFF');
+        if (!isSwappable(startEmp) || !isSwappable(startCand)) continue;
+
+        for (let len = 2; len <= 5 && start + len <= monthDates.length; len++) {
+          const sliceDates = monthDates.slice(start, start + len).map((d) => d.isoDate);
+          let allSwappable = true;
+          let diffCount = 0;
+          let helpfulCount = 0;
+          const fromList: string[] = [];
+          const toList: string[] = [];
+
+          for (const d of sliceDates) {
+            const eS = shiftKey(cumulativeRows[employee]?.[d] ?? 'OFF');
+            const cS = shiftKey(cumulativeRows[candidate]?.[d] ?? 'OFF');
+            if (!isSwappable(eS) || !isSwappable(cS)) {
+              allSwappable = false;
+              break;
+            }
+            if (eS !== cS) {
+              diffCount++;
+              fromList.push(eS);
+              toList.push(cS);
+              const w = gfShiftsByDate[d];
+              if (w && eS !== w && cS === w) helpfulCount++;
+            }
+          }
+          if (!allSwappable || diffCount < 2 || helpfulCount === 0) continue;
+          if (!startWant && helpfulCount === 0) continue;
+
+          const swapped = swapEmployeeShifts(cumulativeRows, employee, candidate, sliceDates);
+          const isoLabel = `${sliceDates[0]}, ${sliceDates[sliceDates.length - 1]}`;
+          tryRegisterMove(
+            candidate,
+            swapped,
+            isoLabel,
+            sliceDates[0],
+            dominantShift(fromList),
+            dominantShift(toList),
+            diffCount === len ? 'WHOLE_BLOCK' : 'PARTIAL_BLOCK',
+            sliceDates.length,
+            `${len}d block swap`,
+          );
+        }
+      }
+
+      // 2. Direct 1-day swaps
+      for (const { isoDate } of monthDates) {
+        const want = gfShiftsByDate[isoDate];
+        if (!want) continue;
+        const eS = shiftKey(cumulativeRows[employee]?.[isoDate] ?? 'OFF');
+        const cS = shiftKey(cumulativeRows[candidate]?.[isoDate] ?? 'OFF');
+        if (eS === want || cS !== want) continue;
+        if (!isSwappable(eS) || !isSwappable(cS)) continue;
+
+        const swapped = swapEmployeeShifts(cumulativeRows, employee, candidate, [isoDate]);
+        tryRegisterMove(
+          candidate,
+          swapped,
+          isoDate,
+          isoDate,
+          eS,
+          cS,
+          'DAY_ONLY',
+          1,
+          'Direct 1d swap',
+        );
+      }
+
+      // 3. Paired 2-date cross-date swaps (1 work↔OFF + 1 OFF↔work) to preserve monthly work-day norm
+      const gainWorkDates: string[] = [];
+      const giveWorkDates: string[] = [];
+      for (const { isoDate } of monthDates) {
+        const eS = shiftKey(cumulativeRows[employee]?.[isoDate] ?? 'OFF');
+        const cS = shiftKey(cumulativeRows[candidate]?.[isoDate] ?? 'OFF');
+        if (!isSwappable(eS) || !isSwappable(cS)) continue;
+        const eWork = isWorkingShift(eS);
+        const cWork = isWorkingShift(cS);
+        if (!eWork && cWork) {
+          // Employee gains a work shift, candidate gives it
+          if (gfShiftsByDate[isoDate] === cS) gainWorkDates.push(isoDate);
+        } else if (eWork && !cWork) {
+          // Employee gives a work shift, gets OFF
+          const want = gfShiftsByDate[isoDate];
+          if (!want || want === 'OFF' || eS !== want) giveWorkDates.push(isoDate);
+        }
+      }
+
+      const limitedGain = gainWorkDates.slice(0, 8);
+      const limitedGive = giveWorkDates
+        .sort((a, b) => (gfShiftsByDate[a] === 'OFF' ? 0 : 1) - (gfShiftsByDate[b] === 'OFF' ? 0 : 1))
+        .slice(0, 8);
+
+      for (const takeDate of limitedGain) {
+        for (const giveDate of limitedGive) {
+          if (takeDate === giveDate) continue;
+          const swapped = swapEmployeeShifts(cumulativeRows, employee, candidate, [takeDate, giveDate]);
+          const giveShift = shiftKey(cumulativeRows[employee]?.[giveDate] ?? 'OFF');
+          const takeShift = shiftKey(cumulativeRows[candidate]?.[takeDate] ?? 'OFF');
+          tryRegisterMove(
+            candidate,
+            swapped,
+            `${giveDate} ↔ ${takeDate}`,
+            takeDate,
+            giveShift,
+            takeShift,
+            'DAY_ONLY',
+            2,
+            'Paired 2d swap',
+          );
+        }
+      }
+
+      // 4. Same-length shifted block swaps
+      const candBlocks = collectWorkingBlocks(cumulativeRows, candidate);
+      for (const rBlock of reqBlocks) {
+        for (const cBlock of candBlocks) {
+          if (rBlock.dates.length !== cBlock.dates.length || rBlock.dates.length < 2) continue;
+          const rSet = new Set(rBlock.dates);
+          const cSet = new Set(cBlock.dates);
+          const unionDates = Array.from(new Set([...rBlock.dates, ...cBlock.dates])).sort();
+
+          let validDisjoint = true;
+          for (const d of unionDates) {
+            const eS = shiftKey(cumulativeRows[employee]?.[d] ?? 'OFF');
+            const cS = shiftKey(cumulativeRows[candidate]?.[d] ?? 'OFF');
+            if (!isSwappable(eS) || !isSwappable(cS)) { validDisjoint = false; break; }
+            if (rSet.has(d) && !cSet.has(d) && cS !== 'OFF') { validDisjoint = false; break; }
+            if (cSet.has(d) && !rSet.has(d) && eS !== 'OFF') { validDisjoint = false; break; }
+          }
+          if (!validDisjoint) continue;
+
+          const swapped = cloneRows(cumulativeRows);
+          for (const d of unionDates) {
+            swapped[employee][d] = cSet.has(d) ? cBlock.shift : 'OFF';
+            swapped[candidate][d] = rSet.has(d) ? rBlock.shift : 'OFF';
+          }
+          const fmtSpan = (ds: string[]) => `${ds[0]}, ${ds[ds.length - 1]}`;
+          tryRegisterMove(
+            candidate,
+            swapped,
+            `${fmtSpan(rBlock.dates)} ↔ ${fmtSpan(cBlock.dates)}`,
+            cBlock.dates[0],
+            rBlock.shift,
+            cBlock.shift,
+            'WHOLE_BLOCK',
+            unionDates.length,
+            `Shifted ${rBlock.dates.length}d block`,
+          );
+        }
+      }
+    }
+
+    if (moves.length === 0) break;
+
+    moves.sort((a, b) => {
+      if (a.tier !== b.tier) return a.tier - b.tier;
+      if (b.matchGain !== a.matchGain) return b.matchGain - a.matchGain;
+      const effDiff = (b.matchGain / b.touchedCount) - (a.matchGain / a.touchedCount);
+      if (Math.abs(effDiff) > 1e-6) return effDiff;
+      if (a.soft !== b.soft) return a.soft - b.soft;
+      const empCmp = a.otherEmployee.localeCompare(b.otherEmployee);
+      return empCmp !== 0 ? empCmp : a.isoDate.localeCompare(b.isoDate);
+    });
+
+    const poolSize = step === 0 ? Math.min(moves.length, 8) : moves.length;
+    const offset = step === 0 && simulationVariant > 0 ? simulationVariant % poolSize : 0;
+    const ordered = offset === 0 ? moves : [...moves.slice(offset, poolSize), ...moves.slice(0, offset), ...moves.slice(poolSize)];
+
+    let committed = false;
+    for (const candidateMove of ordered) {
+      const fullEval = evaluateCandidateScheduleTier(
+        candidateMove.resultingRows, monthDates, roster, year, month, targetNorm, baselineHard
+      );
+      if (fullEval === null) continue;
+
+      cumulativeRows = candidateMove.resultingRows;
+      selectedSwaps.push({
+        employee,
+        otherEmployee: candidateMove.otherEmployee,
+        isoDate: candidateMove.isoDate,
+        candidateIsoDate: candidateMove.candidateIsoDate,
+        from: candidateMove.from,
+        to: candidateMove.to,
+        type: candidateMove.type,
+        status: candidateMove.tier === 0 ? 'good' : 'review',
+        tier: candidateMove.tier,
+        extraEdits: 0,
+        adjustmentNote: candidateMove.adjustmentNote,
+        previewRows: candidateMove.resultingRows,
+      });
+      committed = true;
+      break;
+    }
+
+    if (!committed) break;
+  }
+
+  const finalMatches = countGfMatches(cumulativeRows);
+  const gained = finalMatches - initialMatches;
+
+  if (selectedSwaps.length === 0) {
+    return {
+      possible: false,
+      targetShift: 'GF',
+      swaps: [],
+      finalRoster: currentRows,
+      summary: `Already matched ${initialMatches}/${totalTargetDays} days with the GF schedule; no legal swaps were found to align additional days.`,
+    };
+  }
+
+  const first = selectedSwaps[0];
+  return {
+    possible: true,
+    targetShift: 'GF',
+    swaps: selectedSwaps,
+    finalRoster: cumulativeRows,
+    firstAttempt: `${first.isoDate} with ${first.otherEmployee} (${first.type})`,
+    summary: `Found ${selectedSwaps.length} legal swap${selectedSwaps.length === 1 ? '' : 's'} for ${employee}, improving GF schedule alignment from ${initialMatches}/${totalTargetDays} to ${finalMatches}/${totalTargetDays} days (+${gained}).`,
   };
 }
 
