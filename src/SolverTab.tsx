@@ -346,7 +346,13 @@ export default function SolverTab({
         preview: {
           groupLabel: `Step ${step.stepIndex + 1} · ${step.isoDateLabel}`,
           note: step.description,
-          changes: step.changes,
+          changes: step.changes.map((c) => ({
+            date: c.date,
+            recipientBefore: c.partnerBefore,
+            recipientAfter: c.partnerAfter,
+            requesterBefore: c.requesterBefore,
+            requesterAfter: c.requesterAfter,
+          })),
         },
       });
       setSentStepKeys((prev) => ({
