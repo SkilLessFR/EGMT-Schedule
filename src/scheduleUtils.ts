@@ -2688,3 +2688,105 @@ export function buildEnhancedSwapRequestMessage(
 
   return lines.join('\n');
 }
+
+export type ReturnSwapOption = {
+  date: string;
+  requesterShift: string;
+  candidateShift: string;
+  tier: ComplianceTier;
+  reason: string;
+  isRecommended: boolean;
+};
+
+/**
+ * For a one-sided trade on `requesterDate` (one person gives a work shift, the other gives OFF),
+ * finds legal compensating dates in the same month where the opposite direction can be swapped
+ * so both employees keep their monthly working days balanced.
+ */
+export function findRecommendedReturnSwaps(
+  roster: RosterData,
+  requester: string,
+  candidate: string,
+  requesterDate: string,
+): ReturnSwapOption[] {
+  const reqCur = shiftKey(roster.rows[requester]?.[requesterDate] ?? 'OFF');
+  const candCur = shiftKey(roster.rows[candidate]?.[requesterDate] ?? 'OFF');
+  const reqIsWork = isWorkingShift(reqCur) && reqCur !== 'MID';
+  const candIsWork = isWorkingShift(candCur) && candCur !== 'MID';
+  if (reqIsWork === candIsWork) return [];
+
+  const targetDateObj = new Date(`${requesterDate}T00:00:00`);
+  if (Number.isNaN(targetDateObj.getTime())) return [];
+  const month = targetDateObj.getMonth();
+  const year = targetDateObj.getFullYear();
+  const monthDates = buildMonthDateColumns(year, month);
+  const targetNorm = countLegalWorkingDaysInMonth(month, year);
+
+  const baselineHard = ([0, 1, 2] as ComplianceTier[]).map((t) =>
+    countValidationHardIssues(roster.rows, monthDates, roster, year, month, targetNorm, t, [requester, candidate]).hard
+  );
+
+  const isSwappable = (s: string) => s !== 'MID' && s !== 'H8' && s !== 'ABS';
+  const desiredShift = reqIsWork ? reqCur : candCur;
+
+  const ranked: Array<ReturnSwapOption & { sameShift: boolean; soft: number; dist: number }> = [];
+
+  for (const { isoDate } of monthDates) {
+    if (isoDate === requesterDate) continue;
+    const rS = shiftKey(roster.rows[requester]?.[isoDate] ?? 'OFF');
+    const cS = shiftKey(roster.rows[candidate]?.[isoDate] ?? 'OFF');
+    if (!isSwappable(rS) || !isSwappable(cS)) continue;
+
+    // Need opposite work/OFF direction compared to requesterDate
+    if (reqIsWork) {
+      if (rS !== 'OFF' || !isWorkingShift(cS)) continue;
+    } else {
+      if (!isWorkingShift(rS) || cS !== 'OFF') continue;
+    }
+
+    const swapped = swapEmployeeShifts(roster.rows, requester, candidate, [requesterDate, isoDate]);
+    const evalRes = evaluateCandidateScheduleTier(
+      swapped, monthDates, roster, year, month, targetNorm, baselineHard, [requester, candidate]
+    );
+    if (evalRes === null) continue;
+
+    const givenOrTakenShift = reqIsWork ? cS : rS;
+    const sameShift = givenOrTakenShift === desiredShift;
+    const dist = Math.abs(
+      (new Date(`${isoDate}T00:00:00`).getTime() - targetDateObj.getTime()) / (1000 * 60 * 60 * 24)
+    );
+
+    const reasonParts: string[] = [];
+    if (sameShift) reasonParts.push(`Same shift (${shiftLabel(givenOrTakenShift)})`);
+    if (evalRes.tier === 0) reasonParts.push('Fully rule-compliant');
+    else reasonParts.push('Minor schedule relaxation');
+
+    ranked.push({
+      date: isoDate,
+      requesterShift: rS,
+      candidateShift: cS,
+      tier: evalRes.tier,
+      reason: reasonParts.join(' · '),
+      isRecommended: false,
+      sameShift,
+      soft: evalRes.soft,
+      dist,
+    });
+  }
+
+  ranked.sort((a, b) => {
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    if (a.sameShift !== b.sameShift) return a.sameShift ? -1 : 1;
+    if (a.soft !== b.soft) return a.soft - b.soft;
+    return a.dist - b.dist;
+  });
+
+  return ranked.slice(0, 5).map(({ date, requesterShift, candidateShift, tier, reason }, idx) => ({
+    date,
+    requesterShift,
+    candidateShift,
+    tier,
+    reason,
+    isRecommended: idx === 0,
+  }));
+}

@@ -1,24 +1,27 @@
 import type React from 'react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronLeft, ChevronRight, Activity, Users, ShieldAlert, Layers, ArrowLeftRight, Check, AlertCircle, XCircle, Send, Loader2, Eye } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, Activity, Users, ShieldAlert, Layers, ArrowLeftRight, Check, AlertCircle, XCircle, Send, Loader2, Eye, Sparkles, X } from 'lucide-react';
 import type { RosterData, ShiftEvent } from './types';
 import { sendSwapNotificationRequest } from './swapNotificationService';
 import {
   type AllShiftsGroup,
   type DailyRoster,
   type EnhancedSwapCandidate,
+  type ReturnSwapOption,
   type SwapPreviewGroupKey,
   type SwapSeverity,
   buildAllShiftsGroups,
   buildEnhancedSwapRequestMessage,
   buildSwapPreviewRows,
   findEnhancedSwapCandidates,
+  findRecommendedReturnSwaps,
   groupForShift,
   initials,
   isDayOnlyBoundaryCandidate,
   isPartialBlockOverlapCandidate,
   isSwapRemainingOfBlockCandidate,
   isWholeBlockOverlapCandidate,
+  isWorkingShift,
   shiftHours,
   shiftKey,
   shiftLabel,
@@ -289,22 +292,30 @@ const SwapFinderSection = memo(function SwapFinderSection({
   const [sentEmployees, setSentEmployees] = useState<Set<string>>(new Set());
   const [notificationToast, setNotificationToast] = useState<string | null>(null);
   const [hasEverExpanded, setHasEverExpanded] = useState(expanded);
+  const [pendingOneSidedPrompt, setPendingOneSidedPrompt] = useState<{
+    candidate: EnhancedSwapCandidate;
+    groupKey: SwapPreviewGroupKey;
+    groupLabel: string;
+    options: ReturnSwapOption[];
+    selectedReturnDate: string | null;
+  } | null>(null);
 
   useEffect(() => {
     if (expanded) setHasEverExpanded(true);
   }, [expanded]);
 
-  const handleSend = useCallback(async (
+  const executeSend = useCallback(async (
     candidate: EnhancedSwapCandidate,
     groupKey: SwapPreviewGroupKey,
     groupLabel: string,
+    returnOption: ReturnSwapOption | null = null,
   ) => {
     if (!requesterMessageParts) return;
     const { requester, requesterShift, requesterDate } = requesterMessageParts;
     setSendingEmployee(candidate.employee);
 
     const effectiveCandShift = candidate.smartBlockShift ?? candidate.shift;
-    const message = buildEnhancedSwapRequestMessage(
+    let message = buildEnhancedSwapRequestMessage(
       requester,
       requesterShift,
       requesterDate,
@@ -359,6 +370,25 @@ const SwapFinderSection = memo(function SwapFinderSection({
       });
     }
 
+    let finalGroupLabel = groupLabel;
+    let finalNote = candidate.smartBlockNote || candidate.partialBlockNote || candidate.blockDebt?.debtReason;
+
+    if (returnOption) {
+      if (!changes.some((c) => c.date === returnOption.date)) {
+        changes.push({
+          date: returnOption.date,
+          recipientBefore: returnOption.candidateShift,
+          recipientAfter: returnOption.requesterShift,
+          requesterBefore: returnOption.requesterShift,
+          requesterAfter: returnOption.candidateShift,
+        });
+      }
+      changes.sort((a, b) => a.date.localeCompare(b.date));
+      finalGroupLabel = 'Balanced 2-Day Trade';
+      finalNote = `In return, ${requester.split(' ')[0]} and ${candidate.employee.split(' ')[0]} also swap ${returnOption.date} (${shiftLabel(returnOption.requesterShift)} ↔ ${shiftLabel(returnOption.candidateShift)}) to keep monthly work days balanced.`;
+      message = `${message}\n\nReturn shift proposed on ${returnOption.date}: ${shiftLabel(returnOption.requesterShift)} ↔ ${shiftLabel(returnOption.candidateShift)} (${returnOption.reason}).`;
+    }
+
     try {
       await sendSwapNotificationRequest({
         fromEmployee: requester,
@@ -368,9 +398,9 @@ const SwapFinderSection = memo(function SwapFinderSection({
         candidateShift: effectiveCandShift,
         message,
         preview: {
-          groupLabel,
-          note: candidate.smartBlockNote || candidate.partialBlockNote || candidate.blockDebt?.debtReason,
-          reasons: candidate.reasons,
+          groupLabel: finalGroupLabel,
+          note: finalNote,
+          reasons: returnOption ? [returnOption.reason, ...candidate.reasons] : candidate.reasons,
           changes,
         },
       });
@@ -385,6 +415,31 @@ const SwapFinderSection = memo(function SwapFinderSection({
       setSendingEmployee(null);
     }
   }, [requesterMessageParts, roster]);
+
+  const handleSend = useCallback((
+    candidate: EnhancedSwapCandidate,
+    groupKey: SwapPreviewGroupKey,
+    groupLabel: string,
+  ) => {
+    if (!requesterMessageParts) return;
+    const { requester, requesterShift, requesterDate } = requesterMessageParts;
+    const effectiveCandShift = candidate.smartBlockShift ?? candidate.shift;
+    const isOneSided = groupKey === 'off-day' && isWorkingShift(requesterShift) !== isWorkingShift(effectiveCandShift);
+
+    if (isOneSided && roster) {
+      const options = findRecommendedReturnSwaps(roster, requester, candidate.employee, requesterDate);
+      setPendingOneSidedPrompt({
+        candidate,
+        groupKey,
+        groupLabel,
+        options,
+        selectedReturnDate: options[0]?.date ?? null,
+      });
+      return;
+    }
+
+    void executeSend(candidate, groupKey, groupLabel, null);
+  }, [requesterMessageParts, roster, executeSend]);
 
   const groups = useMemo(() => {
     const requestedDate = requesterMessageParts?.requesterDate;
@@ -479,6 +534,125 @@ const SwapFinderSection = memo(function SwapFinderSection({
                 </div>
               )}
 
+              {pendingOneSidedPrompt && requesterMessageParts && (
+                <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3.5 space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="text-[12px] font-bold text-amber-300 flex items-center gap-1.5">
+                        <Sparkles className="size-3.5" />
+                        One-Sided Trade — Give or Take a Shift in Return?
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-zinc-300 leading-snug">
+                        On <strong>{requesterMessageParts.requesterDate}</strong>,{' '}
+                        {isWorkingShift(requesterMessageParts.requesterShift) ? (
+                          <>you give <strong>{shiftLabel(requesterMessageParts.requesterShift)}</strong> and take <strong>OFF</strong> from <strong>{pendingOneSidedPrompt.candidate.employee}</strong>.</>
+                        ) : (
+                          <>you take <strong>{shiftLabel(pendingOneSidedPrompt.candidate.shift)}</strong> and give <strong>OFF</strong> to <strong>{pendingOneSidedPrompt.candidate.employee}</strong>.</>
+                        )}
+                        {' '}Select a return shift to keep both schedules balanced, or send as a one-sided trade:
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPendingOneSidedPrompt(null)}
+                      className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-200 cursor-pointer"
+                      aria-label="Cancel"
+                    >
+                      <X className="size-4" />
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    {pendingOneSidedPrompt.options.length > 0 ? (
+                      pendingOneSidedPrompt.options.map((opt) => {
+                        const isSelected = pendingOneSidedPrompt.selectedReturnDate === opt.date;
+                        return (
+                          <button
+                            key={opt.date}
+                            type="button"
+                            onClick={() =>
+                              setPendingOneSidedPrompt((prev) => (prev ? { ...prev, selectedReturnDate: opt.date } : prev))
+                            }
+                            className={`w-full flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-[12px] transition-all cursor-pointer ${
+                              isSelected
+                                ? 'border-cyan-400 bg-cyan-500/20 text-white'
+                                : 'border-white/10 bg-zinc-900/60 text-zinc-300 hover:bg-white/5'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 font-semibold">
+                                <span>{opt.date}</span>
+                                <span className="font-mono text-[11px] text-cyan-300">
+                                  {shiftLabel(opt.requesterShift)} ↔ {shiftLabel(opt.candidateShift)}
+                                </span>
+                                {opt.isRecommended && (
+                                  <span className="rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300">
+                                    Recommended
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[10px] text-zinc-400 truncate">{opt.reason}</p>
+                            </div>
+                            <span className={`size-4 shrink-0 rounded-full border flex items-center justify-center ${isSelected ? 'border-cyan-400 bg-cyan-500' : 'border-zinc-500'}`}>
+                              {isSelected && <Check className="size-2.5 text-white" />}
+                            </span>
+                          </button>
+                        );
+                      })
+                    ) : (
+                      <p className="text-[11px] text-zinc-400 italic">
+                        No balanced return-shift dates were found in this month.
+                      </p>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPendingOneSidedPrompt((prev) => (prev ? { ...prev, selectedReturnDate: null } : prev))
+                      }
+                      className={`w-full flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-[12px] transition-all cursor-pointer ${
+                        pendingOneSidedPrompt.selectedReturnDate === null
+                          ? 'border-amber-400 bg-amber-500/20 text-white'
+                          : 'border-white/10 bg-zinc-900/60 text-zinc-300 hover:bg-white/5'
+                      }`}
+                    >
+                      <div>
+                        <div className="font-semibold">One-sided trade only (no return shift)</div>
+                        <p className="text-[10px] text-zinc-400">Send just the single-day request without offering/taking a return shift</p>
+                      </div>
+                      <span className={`size-4 shrink-0 rounded-full border flex items-center justify-center ${pendingOneSidedPrompt.selectedReturnDate === null ? 'border-amber-400 bg-amber-500' : 'border-zinc-500'}`}>
+                        {pendingOneSidedPrompt.selectedReturnDate === null && <Check className="size-2.5 text-white" />}
+                      </span>
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setPendingOneSidedPrompt(null)}
+                      className="rounded-xl border border-white/10 px-3 py-1.5 text-[11px] font-semibold text-zinc-300 hover:bg-white/5 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const prompt = pendingOneSidedPrompt;
+                        const chosenOption = prompt.selectedReturnDate
+                          ? prompt.options.find((o) => o.date === prompt.selectedReturnDate) ?? null
+                          : null;
+                        setPendingOneSidedPrompt(null);
+                        void executeSend(prompt.candidate, prompt.groupKey, prompt.groupLabel, chosenOption);
+                      }}
+                      className="flex items-center gap-1.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 px-3.5 py-1.5 text-[11px] font-bold text-white shadow-sm cursor-pointer"
+                    >
+                      <Send className="size-3" />
+                      {pendingOneSidedPrompt.selectedReturnDate ? 'Send Balanced Swap' : 'Send One-Sided Trade'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {groups.some((group) => group.items.length > 0) ? (
                 groups
                   .filter((group) => group.items.length > 0)
@@ -526,6 +700,125 @@ const SwapFinderSection = memo(function SwapFinderSection({
               ) : (
                 <p className="font-mono text-xs text-zinc-400 italic py-1">No swap candidates available for this day.</p>
               )}
+            </div>
+          )}
+
+          {pendingOneSidedPrompt && requesterMessageParts && (
+            <div className="mt-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3.5 space-y-2.5">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <p className="text-[12px] font-bold text-amber-300 flex items-center gap-1.5">
+                    <Sparkles className="size-3.5" />
+                    One-Sided Trade — Give or Take a Shift in Return?
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-zinc-300 leading-snug">
+                    On <strong>{requesterMessageParts.requesterDate}</strong>,{' '}
+                    {isWorkingShift(requesterMessageParts.requesterShift) ? (
+                      <>you give <strong>{shiftLabel(requesterMessageParts.requesterShift)}</strong> and take <strong>OFF</strong> from <strong>{pendingOneSidedPrompt.candidate.employee}</strong>.</>
+                    ) : (
+                      <>you take <strong>{shiftLabel(pendingOneSidedPrompt.candidate.shift)}</strong> and give <strong>OFF</strong> to <strong>{pendingOneSidedPrompt.candidate.employee}</strong>.</>
+                    )}
+                    {' '}Select a return shift to keep both schedules balanced, or send as a one-sided trade:
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPendingOneSidedPrompt(null)}
+                  className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-200 cursor-pointer"
+                  aria-label="Cancel"
+                >
+                  <X className="size-4" />
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                {pendingOneSidedPrompt.options.length > 0 ? (
+                  pendingOneSidedPrompt.options.map((opt) => {
+                    const isSelected = pendingOneSidedPrompt.selectedReturnDate === opt.date;
+                    return (
+                      <button
+                        key={opt.date}
+                        type="button"
+                        onClick={() =>
+                          setPendingOneSidedPrompt((prev) => (prev ? { ...prev, selectedReturnDate: opt.date } : prev))
+                        }
+                        className={`w-full flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-[12px] transition-all cursor-pointer ${
+                          isSelected
+                            ? 'border-cyan-400 bg-cyan-500/20 text-white'
+                            : 'border-white/10 bg-zinc-900/60 text-zinc-300 hover:bg-white/5'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 font-semibold">
+                            <span>{opt.date}</span>
+                            <span className="font-mono text-[11px] text-cyan-300">
+                              {shiftLabel(opt.requesterShift)} ↔ {shiftLabel(opt.candidateShift)}
+                            </span>
+                            {opt.isRecommended && (
+                              <span className="rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300">
+                                Recommended
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[10px] text-zinc-400 truncate">{opt.reason}</p>
+                        </div>
+                        <span className={`size-4 shrink-0 rounded-full border flex items-center justify-center ${isSelected ? 'border-cyan-400 bg-cyan-500' : 'border-zinc-500'}`}>
+                          {isSelected && <Check className="size-2.5 text-white" />}
+                        </span>
+                      </button>
+                    );
+                  })
+                ) : (
+                  <p className="text-[11px] text-zinc-400 italic">
+                    No balanced return-shift dates were found in this month.
+                  </p>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPendingOneSidedPrompt((prev) => (prev ? { ...prev, selectedReturnDate: null } : prev))
+                  }
+                  className={`w-full flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-[12px] transition-all cursor-pointer ${
+                    pendingOneSidedPrompt.selectedReturnDate === null
+                      ? 'border-amber-400 bg-amber-500/20 text-white'
+                      : 'border-white/10 bg-zinc-900/60 text-zinc-300 hover:bg-white/5'
+                  }`}
+                >
+                  <div>
+                    <div className="font-semibold">One-sided trade only (no return shift)</div>
+                    <p className="text-[10px] text-zinc-400">Send just the single-day request without offering/taking a return shift</p>
+                  </div>
+                  <span className={`size-4 shrink-0 rounded-full border flex items-center justify-center ${pendingOneSidedPrompt.selectedReturnDate === null ? 'border-amber-400 bg-amber-500' : 'border-zinc-500'}`}>
+                    {pendingOneSidedPrompt.selectedReturnDate === null && <Check className="size-2.5 text-white" />}
+                  </span>
+                </button>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setPendingOneSidedPrompt(null)}
+                  className="rounded-xl border border-white/10 px-3 py-1.5 text-[11px] font-semibold text-zinc-300 hover:bg-white/5 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const prompt = pendingOneSidedPrompt;
+                    const chosenOption = prompt.selectedReturnDate
+                      ? prompt.options.find((o) => o.date === prompt.selectedReturnDate) ?? null
+                      : null;
+                    setPendingOneSidedPrompt(null);
+                    void executeSend(prompt.candidate, prompt.groupKey, prompt.groupLabel, chosenOption);
+                  }}
+                  className="flex items-center gap-1.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 px-3.5 py-1.5 text-[11px] font-bold text-white shadow-sm cursor-pointer"
+                >
+                  <Send className="size-3" />
+                  {pendingOneSidedPrompt.selectedReturnDate ? 'Send Balanced Swap' : 'Send One-Sided Trade'}
+                </button>
+              </div>
             </div>
           )}
         </div>

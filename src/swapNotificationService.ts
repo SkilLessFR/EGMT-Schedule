@@ -2,7 +2,6 @@
 /**
  * Handles sending and receiving shift swap push notifications via Cloudflare KV.
  */
-import { showAppNotification } from './notificationService';
 
 export interface SwapChangeDetail {
   date: string;
@@ -94,15 +93,6 @@ export async function sendSwapNotificationRequest(args: SendSwapRequestArgs): Pr
     localStorage.setItem(LOCAL_INBOX_KEY, JSON.stringify(localStore.slice(0, 20)));
   } catch {
     // Ignore
-  }
-
-  // If testing on the same device or self-testing, dispatch local notification
-  if (args.fromEmployee === args.toEmployee) {
-    showAppNotification(`🔄 Shift Swap Request from ${args.fromEmployee}`, {
-      body: `Requested swap for ${args.date} (${args.requesterShift} ↔ ${args.candidateShift}).`,
-      tag: `swap-self-test-${Date.now()}`,
-      data: { url: `/?swapRequestId=${encodeURIComponent(localId)}`, id: localId },
-    }).catch(() => {});
   }
 
   return {

@@ -388,15 +388,17 @@ export default function App() {
           return requests;
         });
 
-        // Notify user about newly arrived pending swap requests
+        // Notify recipient only about newly arrived pending swap requests
         for (const req of requests) {
           if (req.status === 'pending' && !seenSwapIdsRef.current.has(req.id)) {
             seenSwapIdsRef.current.add(req.id);
-            showAppNotification(`🔄 Shift Swap Request from ${req.fromEmployee}`, {
-              body: `${req.fromEmployee} requested to swap shifts with you for ${req.date}. Tap to preview.`,
-              tag: `swap-notification-${req.id}`,
-              data: { url: `/?swapRequestId=${encodeURIComponent(req.id)}`, id: req.id },
-            }).catch(() => {});
+            if (req.fromEmployee !== authenticatedEmployee) {
+              showAppNotification(`🔄 Shift Swap Request from ${req.fromEmployee}`, {
+                body: `${req.fromEmployee} requested to swap shifts with you for ${req.date}. Tap to preview.`,
+                tag: `swap-notification-${req.id}`,
+                data: { url: `/?swapRequestId=${encodeURIComponent(req.id)}`, id: req.id },
+              }).catch(() => {});
+            }
           }
         }
       } catch {
