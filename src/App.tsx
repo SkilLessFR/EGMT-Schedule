@@ -1031,13 +1031,6 @@ export default function App() {
     setCurrentYear(next.getFullYear());
   }, [currentMonth, currentYear]);
 
-  const hasRosterForCurrentMonth = useMemo(() => {
-    if (!roster) return false;
-    return roster.dateColumns.some((col) => {
-      const d = new Date(`${col.isoDate}T00:00:00`);
-      return d.getMonth() === currentMonth && d.getFullYear() === currentYear;
-    });
-  }, [roster, currentMonth, currentYear]);
 
   const monthGridRef = useRef<HTMLDivElement>(null);
   const monthDragStart = useRef<{ x: number; y: number } | null>(null);
