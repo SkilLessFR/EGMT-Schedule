@@ -53,13 +53,12 @@ export function useNotifications(authenticatedEmployee?: string | null) {
       setTaskAlertsEnabled(true);
       localStorage.setItem(NOTIFICATION_PREF_KEY, 'true');
 
-      // Sync Web Push subscription to Cloudflare KV for this employee
-      const empToSync = authenticatedEmployee || localStorage.getItem('work-schedule-employee');
-      if (empToSync) {
+      // Sync Web Push subscription to Cloudflare KV only for authenticated employee
+      if (authenticatedEmployee) {
         try {
           const sub = await getPushSubscription();
           if (sub) {
-            syncPushSubscriptionToKv(empToSync, sub.toJSON()).catch(() => {});
+            syncPushSubscriptionToKv(authenticatedEmployee, sub.toJSON()).catch(() => {});
           }
         } catch {
           // Non-blocking
@@ -85,13 +84,12 @@ export function useNotifications(authenticatedEmployee?: string | null) {
       setTestSent(true);
       setTimeout(() => setTestSent(false), 3500);
 
-      const empToSync = authenticatedEmployee || localStorage.getItem('work-schedule-employee');
-      if (empToSync) {
+      if (authenticatedEmployee) {
         try {
           const sub = await getPushSubscription();
           if (sub) {
-            await syncPushSubscriptionToKv(empToSync, sub.toJSON());
-            const bgRes = await triggerRemoteTestPush(empToSync, 4);
+            await syncPushSubscriptionToKv(authenticatedEmployee, sub.toJSON());
+            const bgRes = await triggerRemoteTestPush(authenticatedEmployee, 4);
             if (bgRes.success) {
               setBackgroundPushScheduled(true);
               setTimeout(() => setBackgroundPushScheduled(false), 7000);

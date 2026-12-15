@@ -1,8 +1,8 @@
 import { useMemo } from 'react';
-import { ArrowLeftRight, ArrowRight, CalendarRange, CheckCircle2, Eye, Sparkles, X } from 'lucide-react';
+import { ArrowLeftRight, ArrowRight, CalendarRange, Eye, X } from 'lucide-react';
 import type { RosterData } from './types';
 import type { SwapChangeDetail, SwapRequestItem } from './swapNotificationService';
-import { colorFor, hours, initials, isWorkingShift, shiftKey, shiftLabel } from './scheduleUtils';
+import { colorFor, hours, initials, shiftKey, shiftLabel } from './scheduleUtils';
 
 interface SwapRequestModalProps {
   request: SwapRequestItem;
@@ -60,81 +60,6 @@ export default function SwapRequestModal({
       },
     ];
   }, [request]);
-
-  const analysis = useMemo(() => {
-    let recWorkBefore = 0;
-    let recWorkAfter = 0;
-    let reqWorkBefore = 0;
-    let reqWorkAfter = 0;
-    const recOffGained: string[] = [];
-    const reqOffGained: string[] = [];
-    const recShiftsTaken: string[] = [];
-    const reqShiftsTaken: string[] = [];
-
-    for (const ch of changes) {
-      const rb = shiftKey(ch.recipientBefore);
-      const ra = shiftKey(ch.recipientAfter);
-      const qb = shiftKey(ch.requesterBefore);
-      const qa = shiftKey(ch.requesterAfter);
-
-      if (isWorkingShift(rb)) recWorkBefore++;
-      if (isWorkingShift(ra)) {
-        recWorkAfter++;
-        if (ra !== rb) recShiftsTaken.push(`${shiftLabel(ra)} on ${formatShortDate(ch.date)}`);
-      } else if (isWorkingShift(rb) && !isWorkingShift(ra)) {
-        recOffGained.push(formatShortDate(ch.date));
-      }
-
-      if (isWorkingShift(qb)) reqWorkBefore++;
-      if (isWorkingShift(qa)) {
-        reqWorkAfter++;
-        if (qa !== qb) reqShiftsTaken.push(`${shiftLabel(qa)} on ${formatShortDate(ch.date)}`);
-      } else if (isWorkingShift(qb) && !isWorkingShift(qa)) {
-        reqOffGained.push(formatShortDate(ch.date));
-      }
-    }
-
-    const recWorkDiff = recWorkAfter - recWorkBefore;
-    const reqWorkDiff = reqWorkAfter - reqWorkBefore;
-
-    const recipientBenefits: string[] = [];
-    if (recWorkDiff === 0) {
-      recipientBenefits.push('Keeps your total monthly working days unchanged (balanced 1-for-1 trade).');
-    } else if (recWorkDiff < 0) {
-      recipientBenefits.push(`Reduces your working days by ${Math.abs(recWorkDiff)} day(s) in this period.`);
-    } else {
-      recipientBenefits.push(`Adds ${recWorkDiff} working day(s) to your schedule (check if you want extra hours).`);
-    }
-
-    if (recOffGained.length > 0) {
-      recipientBenefits.push(`Gives you ${recOffGained.length === 1 ? 'a day' : `${recOffGained.length} days`} OFF on ${recOffGained.join(', ')}.`);
-    }
-    if (recShiftsTaken.length > 0) {
-      recipientBenefits.push(`You cover ${recShiftsTaken.slice(0, 2).join(', ')}${recShiftsTaken.length > 2 ? ` (+${recShiftsTaken.length - 2} more)` : ''}.`);
-    }
-    if (changes.length > 1) {
-      recipientBenefits.push(`Swaps ${changes.length} days together so your shift block stays clean and continuous.`);
-    }
-
-    const requesterBenefits: string[] = [];
-    if (reqOffGained.length > 0) {
-      requesterBenefits.push(`Frees up ${reqOffGained.join(', ')} as OFF for ${request.fromEmployee.split(' ')[0]}.`);
-    }
-    if (reqShiftsTaken.length > 0) {
-      requesterBenefits.push(`${request.fromEmployee.split(' ')[0]} gets ${reqShiftsTaken.slice(0, 2).join(', ')}${reqShiftsTaken.length > 2 ? ` (+${reqShiftsTaken.length - 2} more)` : ''}.`);
-    }
-    if (reqWorkDiff === 0) {
-      requesterBenefits.push(`Keeps ${request.fromEmployee.split(' ')[0]}'s monthly working days balanced as well.`);
-    }
-
-    if (request.preview?.reasons) {
-      for (const r of request.preview.reasons.slice(0, 3)) {
-        if (!recipientBenefits.includes(r)) recipientBenefits.push(r);
-      }
-    }
-
-    return { recipientBenefits, requesterBenefits };
-  }, [changes, request]);
 
   const previewRows = useMemo(() => {
     if (!roster) return null;
@@ -276,33 +201,6 @@ export default function SwapRequestModal({
                 </div>
               </div>
             ))}
-          </div>
-        </div>
-
-        {/* Mutual Benefits */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          <div className="rounded-2xl border border-emerald-500/25 bg-emerald-500/10 p-3 space-y-1.5">
-            <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
-              <CheckCircle2 className="size-3.5" />
-              <span>How It Benefits You</span>
-            </div>
-            <ul className="space-y-1 text-[12px] text-emerald-900 dark:text-emerald-100/90">
-              {analysis.recipientBenefits.map((item, idx) => (
-                <li key={idx} className="leading-snug">• {item}</li>
-              ))}
-            </ul>
-          </div>
-
-          <div className="rounded-2xl border border-blue-500/25 bg-blue-500/10 p-3 space-y-1.5">
-            <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-blue-700 dark:text-blue-300">
-              <Sparkles className="size-3.5" />
-              <span>How It Helps {request.fromEmployee.split(' ')[0]}</span>
-            </div>
-            <ul className="space-y-1 text-[12px] text-blue-900 dark:text-blue-100/90">
-              {analysis.requesterBenefits.map((item, idx) => (
-                <li key={idx} className="leading-snug">• {item}</li>
-              ))}
-            </ul>
           </div>
         </div>
 

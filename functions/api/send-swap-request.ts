@@ -97,7 +97,7 @@ export async function onRequestPost(context: PagesContext) {
   }
 
   try {
-    const payload = await context.request.json() as Partial<SwapRequestPayload>;
+    const payload = await context.request.json() as Partial<SwapRequestPayload> & { senderEndpoint?: string };
     const fromEmployee = payload.fromEmployee?.trim();
     const toEmployee = payload.toEmployee?.trim();
     const date = payload.date?.trim();
@@ -135,11 +135,34 @@ export async function onRequestPost(context: PagesContext) {
     await kv.put(`inbox:${toEmployee}`, JSON.stringify(trimmedInbox));
 
     // 2. Dispatch real Web Push notification if recipient has an active subscription in KV
-    const rawSub = await kv.get(`sub:${toEmployee}`, 'text');
+    // Never dispatch Web Push to the sender's own device(s)
+    const rawSub = fromEmployee === toEmployee ? null : await kv.get(`sub:${toEmployee}`, 'text');
     let pushDispatched = false;
     let pushError: string | undefined;
 
     if (rawSub) {
+      const excludeEndpoints: string[] = [];
+      if (typeof payload.senderEndpoint === 'string' && payload.senderEndpoint) {
+        excludeEndpoints.push(payload.senderEndpoint);
+      }
+      try {
+        const rawSenderSub = await kv.get(`sub:${fromEmployee}`, 'text');
+        if (rawSenderSub) {
+          const parsedSender = JSON.parse(rawSenderSub);
+          if (Array.isArray(parsedSender.subscriptions)) {
+            for (const s of parsedSender.subscriptions) {
+              if (s?.endpoint) excludeEndpoints.push(s.endpoint);
+            }
+          } else if (parsedSender.subscription?.endpoint) {
+            excludeEndpoints.push(parsedSender.subscription.endpoint);
+          } else if (parsedSender.endpoint) {
+            excludeEndpoints.push(parsedSender.endpoint);
+          }
+        }
+      } catch {
+        // Non-critical
+      }
+
       const pushRes = await dispatchWebPush(rawSub, {
         title: `🔄 Shift Swap Request from ${fromEmployee}`,
         body: `${fromEmployee} requested to swap shifts with you for ${date} (${payload.requesterShift || 'OFF'} ↔ ${payload.candidateShift || 'OFF'}).`,
@@ -147,7 +170,7 @@ export async function onRequestPost(context: PagesContext) {
         badge: '/logo.png',
         tag: `swap-req-${newRequest.id}`,
         data: { url: `/?swapRequestId=${encodeURIComponent(newRequest.id)}`, id: newRequest.id },
-      });
+      }, excludeEndpoints);
       pushDispatched = pushRes.success;
       if (!pushRes.success) {
         pushError = pushRes.error;

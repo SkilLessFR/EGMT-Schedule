@@ -354,19 +354,19 @@ export default function App() {
   }, []);
 
   // Proactively ensure the current device's Web Push subscription is linked in Cloudflare KV
+  // Only bind to authenticatedEmployee so viewing another colleague's calendar never links this device to them.
   useEffect(() => {
-    const activeEmp = authenticatedEmployee || selectedEmployee;
-    if (!activeEmp) return;
+    if (!authenticatedEmployee) return;
     if (getNotificationPermission() === 'granted') {
       getPushSubscription()
         .then((sub) => {
           if (sub) {
-            syncPushSubscriptionToKv(activeEmp, sub.toJSON()).catch(() => {});
+            syncPushSubscriptionToKv(authenticatedEmployee, sub.toJSON()).catch(() => {});
           }
         })
         .catch(() => {});
     }
-  }, [authenticatedEmployee, selectedEmployee]);
+  }, [authenticatedEmployee]);
 
   // Poll Cloudflare KV for incoming shift swap requests directed to this employee
   useEffect(() => {
@@ -422,17 +422,43 @@ export default function App() {
     };
   }, [authenticatedEmployee]);
 
-  // Listen for service-worker notification clicks to open the Swap Request Preview screen
+  // Listen for service-worker / notification clicks to open the Swap Request Preview screen immediately
   useEffect(() => {
-    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
-    const onSwMessage = (event: MessageEvent) => {
-      if (event.data?.type === 'OPEN_SWAP_REQUEST' && event.data?.id) {
-        setPendingSwapRequestId(String(event.data.id));
+    const triggerOpen = (id: string) => {
+      setPendingSwapRequestId(id);
+      if (authenticatedEmployee) {
+        getIncomingSwapRequests(authenticatedEmployee)
+          .then((requests) => {
+            setIncomingSwapRequests(requests);
+          })
+          .catch(() => {});
       }
     };
-    navigator.serviceWorker.addEventListener('message', onSwMessage);
-    return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
-  }, []);
+
+    const onSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'OPEN_SWAP_REQUEST' && event.data?.id) {
+        triggerOpen(String(event.data.id));
+      }
+    };
+
+    const onCustomOpen = (event: Event) => {
+      const detail = (event as CustomEvent<{ id?: string }>).detail;
+      if (detail?.id) {
+        triggerOpen(String(detail.id));
+      }
+    };
+
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', onSwMessage);
+    }
+    window.addEventListener('open-swap-request', onCustomOpen);
+    return () => {
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', onSwMessage);
+      }
+      window.removeEventListener('open-swap-request', onCustomOpen);
+    };
+  }, [authenticatedEmployee]);
 
   // Auto-open the targeted swap request preview when its ID arrives via notification click
   useEffect(() => {

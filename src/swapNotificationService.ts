@@ -3,6 +3,8 @@
  * Handles sending and receiving shift swap push notifications via Cloudflare KV.
  */
 
+import { getPushSubscription } from './notificationService';
+
 export interface SwapChangeDetail {
   date: string;
   recipientBefore: string;
@@ -58,12 +60,21 @@ export async function sendSwapNotificationRequest(args: SendSwapRequestArgs): Pr
   }
 
   // 2. Dispatch to Cloudflare KV backend
+  let senderEndpoint: string | undefined;
+  try {
+    const sub = await getPushSubscription();
+    senderEndpoint = sub?.endpoint;
+  } catch {
+    // Non-critical
+  }
+
   try {
     const res = await fetch('/api/send-swap-request', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         ...args,
+        senderEndpoint,
         createdAt: new Date().toISOString(),
       }),
     });

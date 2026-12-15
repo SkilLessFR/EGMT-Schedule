@@ -26,7 +26,8 @@ export interface StoredSubscription {
 
 export async function dispatchWebPush(
   rawSubData: string | Record<string, unknown>,
-  notification: PushNotificationData
+  notification: PushNotificationData,
+  excludeEndpoints: string[] = []
 ): Promise<{ success: boolean; status?: number; error?: string; deliveredCount?: number }> {
   try {
     let subs: StoredSubscription[] = [];
@@ -55,8 +56,9 @@ export async function dispatchWebPush(
       }
     }
 
+    const excluded = new Set(excludeEndpoints.filter(Boolean));
     const validSubs = subs.filter(
-      (s) => s && typeof s.endpoint === 'string' && s.keys && s.keys.p256dh && s.keys.auth
+      (s) => s && typeof s.endpoint === 'string' && !excluded.has(s.endpoint) && s.keys && s.keys.p256dh && s.keys.auth
     );
 
     if (validSubs.length === 0) {

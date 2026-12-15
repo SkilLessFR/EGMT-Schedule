@@ -159,7 +159,14 @@ export async function showAppNotification(title: string, options?: NotificationO
 
     // Fallback if service worker registration is unavailable
     if (typeof Notification === 'function') {
-      new Notification(title, notificationOptions);
+      const notif = new Notification(title, notificationOptions);
+      const swapId = (notificationOptions.data as { id?: string } | undefined)?.id;
+      if (swapId) {
+        notif.onclick = () => {
+          window.focus();
+          window.dispatchEvent(new CustomEvent('open-swap-request', { detail: { id: swapId } }));
+        };
+      }
       return true;
     }
   } catch (err) {
