@@ -26,6 +26,7 @@ export interface SwapRequestPayload {
   message: string;
   createdAt: string;
   status: 'pending' | 'accepted' | 'declined';
+  preview?: unknown;
 }
 
 const jsonHeaders = {
@@ -118,6 +119,7 @@ export async function onRequestPost(context: PagesContext) {
       message: payload.message || `${fromEmployee} requested a shift swap for ${date}.`,
       createdAt: payload.createdAt || new Date().toISOString(),
       status: 'pending',
+      ...(payload.preview ? { preview: payload.preview } : {}),
     };
 
     // 1. Append to recipient's inbox in Cloudflare KV
@@ -144,7 +146,7 @@ export async function onRequestPost(context: PagesContext) {
         icon: '/logo.png',
         badge: '/logo.png',
         tag: `swap-req-${newRequest.id}`,
-        data: { url: '/', id: newRequest.id },
+        data: { url: `/?swapRequestId=${encodeURIComponent(newRequest.id)}`, id: newRequest.id },
       });
       pushDispatched = pushRes.success;
       if (!pushRes.success) {

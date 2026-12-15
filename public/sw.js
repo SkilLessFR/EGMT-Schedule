@@ -52,16 +52,20 @@ self.addEventListener('push', (event) => {
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const targetUrl = event.notification.data?.url || '/';
+  const swapRequestId = event.notification.data?.id;
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
-      // Focus existing window if available
+      // Focus existing window if available and notify it to open the swap preview
       for (const client of clientList) {
         if ('focus' in client) {
+          if (swapRequestId) {
+            client.postMessage({ type: 'OPEN_SWAP_REQUEST', id: swapRequestId, url: targetUrl });
+          }
           return client.focus();
         }
       }
-      // Otherwise open new window
+      // Otherwise open new window at the deep-link URL
       if (self.clients.openWindow) {
         return self.clients.openWindow(targetUrl);
       }

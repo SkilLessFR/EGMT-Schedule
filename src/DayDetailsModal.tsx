@@ -294,7 +294,11 @@ const SwapFinderSection = memo(function SwapFinderSection({
     if (expanded) setHasEverExpanded(true);
   }, [expanded]);
 
-  const handleSend = useCallback(async (candidate: EnhancedSwapCandidate) => {
+  const handleSend = useCallback(async (
+    candidate: EnhancedSwapCandidate,
+    groupKey: SwapPreviewGroupKey,
+    groupLabel: string,
+  ) => {
     if (!requesterMessageParts) return;
     const { requester, requesterShift, requesterDate } = requesterMessageParts;
     setSendingEmployee(candidate.employee);
@@ -317,6 +321,44 @@ const SwapFinderSection = memo(function SwapFinderSection({
       },
     );
 
+    const changes: Array<{
+      date: string;
+      recipientBefore: string;
+      recipientAfter: string;
+      requesterBefore: string;
+      requesterAfter: string;
+    }> = [];
+
+    if (roster) {
+      const previewRows = buildSwapPreviewRows(roster, requester, requesterDate, candidate, groupKey);
+      for (const col of roster.dateColumns) {
+        const d = col.isoDate;
+        const recBefore = roster.rows[candidate.employee]?.[d] || 'OFF';
+        const recAfter = previewRows[candidate.employee]?.[d] || 'OFF';
+        const reqBefore = roster.rows[requester]?.[d] || 'OFF';
+        const reqAfter = previewRows[requester]?.[d] || 'OFF';
+        if (recBefore !== recAfter || reqBefore !== reqAfter) {
+          changes.push({
+            date: d,
+            recipientBefore: recBefore,
+            recipientAfter: recAfter,
+            requesterBefore: reqBefore,
+            requesterAfter: reqAfter,
+          });
+        }
+      }
+    }
+
+    if (changes.length === 0) {
+      changes.push({
+        date: requesterDate,
+        recipientBefore: effectiveCandShift,
+        recipientAfter: requesterShift,
+        requesterBefore: requesterShift,
+        requesterAfter: effectiveCandShift,
+      });
+    }
+
     try {
       await sendSwapNotificationRequest({
         fromEmployee: requester,
@@ -325,6 +367,12 @@ const SwapFinderSection = memo(function SwapFinderSection({
         requesterShift,
         candidateShift: effectiveCandShift,
         message,
+        preview: {
+          groupLabel,
+          note: candidate.smartBlockNote || candidate.partialBlockNote || candidate.blockDebt?.debtReason,
+          reasons: candidate.reasons,
+          changes,
+        },
       });
 
       setSentEmployees((prev) => new Set(prev).add(candidate.employee));
@@ -336,7 +384,7 @@ const SwapFinderSection = memo(function SwapFinderSection({
     } finally {
       setSendingEmployee(null);
     }
-  }, [requesterMessageParts]);
+  }, [requesterMessageParts, roster]);
 
   const groups = useMemo(() => {
     const requestedDate = requesterMessageParts?.requesterDate;
@@ -452,7 +500,7 @@ const SwapFinderSection = memo(function SwapFinderSection({
                             candidate={candidate}
                             expanded={expandedEmployee === `${group.key}-${candidate.employee}`}
                             onToggle={() => setExpandedEmployee((current) => (current === `${group.key}-${candidate.employee}` ? null : `${group.key}-${candidate.employee}`))}
-                            onSend={() => handleSend(candidate)}
+                            onSend={() => handleSend(candidate, group.key, group.label)}
                             onPreview={onPreviewSwap && roster && requesterMessageParts ? () => {
                               const rows = buildSwapPreviewRows(
                                 roster,

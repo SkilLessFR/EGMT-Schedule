@@ -26,6 +26,7 @@ import {
 } from './scheduleUtils';
 import { parseGirlfriendScheduleImage, type ParsedGfShift } from './gfScheduleParser';
 import DayDetailsModal, { type SwapPreviewRequest } from './DayDetailsModal';
+import SwapRequestModal from './SwapRequestModal';
 import AuthPinModal from './AuthPinModal';
 import { AUTH_STORAGE_KEY, syncPushSubscriptionToKv } from './authConfig';
 import { NotificationSettingsCard, NotificationPromptBanner } from './NotificationManager';
@@ -162,6 +163,11 @@ export default function App() {
   const [authModalTarget, setAuthModalTarget] = useState<string | null>(null);
   const [isEmployeeDialogOpen, setIsEmployeeDialogOpen] = useState(false);
   const [incomingSwapRequests, setIncomingSwapRequests] = useState<SwapRequestItem[]>([]);
+  const [selectedSwapRequest, setSelectedSwapRequest] = useState<SwapRequestItem | null>(null);
+  const [pendingSwapRequestId, setPendingSwapRequestId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('swapRequestId');
+  });
   const seenSwapIdsRef = useRef<Set<string>>(new Set());
   const [query, setQuery] = useState('');
   const [currentMonth, setCurrentMonth] = useState(new Date().getMonth());
@@ -387,8 +393,9 @@ export default function App() {
           if (req.status === 'pending' && !seenSwapIdsRef.current.has(req.id)) {
             seenSwapIdsRef.current.add(req.id);
             showAppNotification(`🔄 Shift Swap Request from ${req.fromEmployee}`, {
-              body: `${req.fromEmployee} requested to swap shifts with you for ${req.date}.`,
+              body: `${req.fromEmployee} requested to swap shifts with you for ${req.date}. Tap to preview.`,
               tag: `swap-notification-${req.id}`,
+              data: { url: `/?swapRequestId=${encodeURIComponent(req.id)}`, id: req.id },
             }).catch(() => {});
           }
         }
@@ -412,6 +419,33 @@ export default function App() {
       window.removeEventListener('focus', onVisible);
     };
   }, [authenticatedEmployee]);
+
+  // Listen for service-worker notification clicks to open the Swap Request Preview screen
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const onSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'OPEN_SWAP_REQUEST' && event.data?.id) {
+        setPendingSwapRequestId(String(event.data.id));
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
+  }, []);
+
+  // Auto-open the targeted swap request preview when its ID arrives via notification click
+  useEffect(() => {
+    if (!pendingSwapRequestId || incomingSwapRequests.length === 0) return;
+    const match = incomingSwapRequests.find((r) => r.id === pendingSwapRequestId);
+    if (match) {
+      setSelectedSwapRequest(match);
+      setPendingSwapRequestId(null);
+      if (typeof window !== 'undefined' && window.location.search.includes('swapRequestId=')) {
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.delete('swapRequestId');
+        window.history.replaceState({}, '', `${nextUrl.pathname}${nextUrl.search}${nextUrl.hash}`);
+      }
+    }
+  }, [pendingSwapRequestId, incomingSwapRequests]);
 
   useEffect(() => {
     audioRef.current = new Audio('/alarm.mp3');
@@ -1188,7 +1222,8 @@ export default function App() {
                 {incomingSwapRequests.map((req) => (
                   <div
                     key={req.id}
-                    className="flex items-center justify-between gap-3 rounded-2xl border border-cyan-500/30 bg-cyan-500/10 p-3 text-cyan-600 dark:text-cyan-400 backdrop-blur-md animate-fadeIn"
+                    onClick={() => setSelectedSwapRequest(req)}
+                    className="flex items-center justify-between gap-3 rounded-2xl border border-cyan-500/30 bg-cyan-500/10 p-3 text-cyan-600 dark:text-cyan-400 backdrop-blur-md animate-fadeIn cursor-pointer hover:bg-cyan-500/15 transition-colors"
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <div className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-cyan-500/20">
@@ -1199,26 +1234,25 @@ export default function App() {
                           Swap Request from {req.fromEmployee}
                         </p>
                         <p className="text-[11px] opacity-90 truncate">
-                          Date: <strong>{req.date}</strong> ({shiftLabel(req.requesterShift)} ↔ {shiftLabel(req.candidateShift)})
+                          Date: <strong>{req.date}</strong> ({shiftLabel(req.requesterShift)} ↔ {shiftLabel(req.candidateShift)}) · Tap to preview
                         </p>
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
-                        onClick={() => {
-                          if (roster && selectedEmployee) {
-                            const ev = eventForIso(roster, selectedEmployee, req.date);
-                            setSelectedEvent(ev);
-                          }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedSwapRequest(req);
                         }}
                         className="rounded-xl bg-cyan-600 px-2.5 py-1.5 text-[11px] font-bold text-white shadow-sm hover:bg-cyan-500 transition-all active:scale-95 cursor-pointer"
                       >
-                        View Day
+                        Review & Preview
                       </button>
                       <button
                         type="button"
-                        onClick={async () => {
+                        onClick={async (e) => {
+                          e.stopPropagation();
                           if (authenticatedEmployee) {
                             await dismissIncomingSwapRequest(authenticatedEmployee, req.id);
                             setIncomingSwapRequests((prev) => prev.filter((r) => r.id !== req.id));
@@ -2580,6 +2614,32 @@ export default function App() {
             onClose={() => setAuthModalTarget(null)}
             onAuthenticated={handleAuthSuccess}
           />
+
+          {selectedSwapRequest && (
+            <SwapRequestModal
+              request={selectedSwapRequest}
+              roster={roster}
+              currentEmployee={authenticatedEmployee || selectedEmployee}
+              onClose={() => setSelectedSwapRequest(null)}
+              onDismiss={async (req) => {
+                if (authenticatedEmployee) {
+                  await dismissIncomingSwapRequest(authenticatedEmployee, req.id);
+                  setIncomingSwapRequests((prev) => prev.filter((r) => r.id !== req.id));
+                }
+              }}
+              onPreviewOnCalendar={(previewRows, partner, groupLabel, note) => {
+                if (!roster) return;
+                setSwapPreview({
+                  roster: { ...roster, rows: previewRows },
+                  requester: authenticatedEmployee || selectedEmployee,
+                  partner,
+                  groupLabel,
+                  note,
+                });
+                setActiveTab('calendar');
+              }}
+            />
+          )}
 
           {/* Employee Selection Dialog Modal */}
           {isEmployeeDialogOpen && (

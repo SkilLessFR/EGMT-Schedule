@@ -4,6 +4,21 @@
  */
 import { showAppNotification } from './notificationService';
 
+export interface SwapChangeDetail {
+  date: string;
+  recipientBefore: string;
+  recipientAfter: string;
+  requesterBefore: string;
+  requesterAfter: string;
+}
+
+export interface SwapRequestPreviewData {
+  groupLabel?: string;
+  note?: string;
+  reasons?: string[];
+  changes: SwapChangeDetail[];
+}
+
 export interface SwapRequestItem {
   id: string;
   fromEmployee: string;
@@ -14,6 +29,7 @@ export interface SwapRequestItem {
   message: string;
   createdAt: string;
   status: 'pending' | 'accepted' | 'declined';
+  preview?: SwapRequestPreviewData;
 }
 
 export interface SendSwapRequestArgs {
@@ -23,6 +39,7 @@ export interface SendSwapRequestArgs {
   requesterShift: string;
   candidateShift: string;
   message: string;
+  preview?: SwapRequestPreviewData;
 }
 
 const LOCAL_INBOX_KEY = 'work-schedule-local-inbox';
@@ -65,10 +82,11 @@ export async function sendSwapNotificationRequest(args: SendSwapRequestArgs): Pr
   }
 
   // 3. Fallback: store in local storage if offline/pure client mode
+  const localId = crypto.randomUUID();
   try {
     const localStore = JSON.parse(localStorage.getItem(LOCAL_INBOX_KEY) || '[]');
     localStore.unshift({
-      id: crypto.randomUUID(),
+      id: localId,
       ...args,
       createdAt: new Date().toISOString(),
       status: 'pending',
@@ -83,6 +101,7 @@ export async function sendSwapNotificationRequest(args: SendSwapRequestArgs): Pr
     showAppNotification(`🔄 Shift Swap Request from ${args.fromEmployee}`, {
       body: `Requested swap for ${args.date} (${args.requesterShift} ↔ ${args.candidateShift}).`,
       tag: `swap-self-test-${Date.now()}`,
+      data: { url: `/?swapRequestId=${encodeURIComponent(localId)}`, id: localId },
     }).catch(() => {});
   }
 
