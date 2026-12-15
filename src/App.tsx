@@ -1,12 +1,13 @@
 // App.tsx
 import type React from 'react';
 import { useEffect, useMemo, useRef, useState, useCallback, Suspense, lazy } from 'react';
-import { BarChart3, Calendar as CalendarIcon, Check, ChevronLeft, ChevronRight, ChevronDown, Moon, Search, Settings2, Sun, Users, Wallet, CheckSquare, Plus, Trash2, Bell, AlertTriangle, Edit2, X, UploadCloud, Loader2, Cloud, ShieldCheck, LogOut, Lock, ArrowLeftRight, Save, Sparkles, RotateCcw, CheckCircle2, AlertCircle, Send, CalendarRange, Eye, Heart } from 'lucide-react';
+import { BarChart3, Calendar as CalendarIcon, Check, ChevronLeft, ChevronRight, ChevronDown, Moon, Search, Settings2, Sun, Users, Wallet, CheckSquare, Plus, Trash2, Bell, AlertTriangle, Edit2, X, UploadCloud, Loader2, Cloud, ShieldCheck, LogOut, Lock, ArrowLeftRight, Save, Send, CalendarRange, Eye } from 'lucide-react';
 import type { RosterData, ShiftEvent } from './types';
 import { parseRoster, mergeRosters, remapRosterYear } from './parser';
 import { isRemovedEmployee } from './authConfig';
 
 const ScheduleBuilderTab = lazy(() => import('./ScheduleBuilderTab'));
+import SolverTab from './SolverTab';
 import { countLegalWorkingDaysInMonth } from './schedule';
 import {
   colorFor,
@@ -16,15 +17,12 @@ import {
   eventForIso,
   GLASS_CARD,
   GLASS_NAV,
-  findShiftTransformationPreview,
-  findGfAlignmentTransformationPreview,
   shiftLabel,
   initials,
   isEmployeeOnShift,
   isNationalHoliday,
   ONLY_ON_SHIFT_NOTIFS_KEY,
 } from './scheduleUtils';
-import { parseGirlfriendScheduleImage, type ParsedGfShift } from './gfScheduleParser';
 import DayDetailsModal, { type SwapPreviewRequest } from './DayDetailsModal';
 import SwapRequestModal from './SwapRequestModal';
 import AuthPinModal from './AuthPinModal';
@@ -83,29 +81,6 @@ function monthDays(month: number, year: number) {
   return Array.from({ length: 42 }, (_, index) => new Date(start.getFullYear(), start.getMonth(), start.getDate() + index));
 }
 function iso(date: Date) { return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`; }
-
-function formatSwapDateRange(dateText: string) {
-  const dates = dateText.split(', ').filter(Boolean);
-  if (dates.length <= 1) return dateText;
-  const first = dates[0];
-  const last = dates[dates.length - 1];
-  const firstParts = first.split('-');
-  const lastParts = last.split('-');
-  if (firstParts.length === 3 && lastParts.length === 3 && firstParts[0] === lastParts[0] && firstParts[1] === lastParts[1]) {
-    return `${first} → ${last}`;
-  }
-  return `${first} → ${last}`;
-}
-
-function formatRequiredSwap(swap: ReturnType<typeof findShiftTransformationPreview>['swaps'][number]) {
-  const crossDateParts = swap.isoDate.split(' ↔ ');
-  if (crossDateParts.length === 2) {
-    const giveRange = formatSwapDateRange(crossDateParts[0]);
-    const takeRange = formatSwapDateRange(crossDateParts[1]);
-    return `Give your ${shiftLabel(swap.from)} (${giveRange}); take ${swap.otherEmployee}'s ${shiftLabel(swap.to)} (${takeRange}).`;
-  }
-  return `Take ${swap.otherEmployee}'s ${shiftLabel(swap.to)} on ${formatSwapDateRange(swap.isoDate)}.`;
-}
 
 function displayFileName(fileName: string | undefined | null) {
   if (!fileName || !fileName.trim()) return 'Untitled roster';
@@ -845,19 +820,6 @@ export default function App() {
   }, [dark]);
 
   const [activeTab, setActiveTab] = useState<'calendar' | 'reports' | 'tasks' | 'settings' | 'solver' | 'builder'>('calendar');
-  const [solverTargetShift, setSolverTargetShift] = useState<string>('M');
-  const [solverResult, setSolverResult] = useState<ReturnType<typeof findShiftTransformationPreview> | null>(null);
-  const [solverSimulationVariant, setSolverSimulationVariant] = useState(0);
-  const gfSolverFileInputRef = useRef<HTMLInputElement | null>(null);
-  const [solverGfSchedule, setSolverGfSchedule] = useState<{
-    shiftsByDate: Record<string, ParsedGfShift>;
-    fileName: string;
-    confidence: 'high' | 'medium' | 'low';
-    coloredDaysCount: number;
-  } | null>(null);
-  const [isParsingGfSolver, setIsParsingGfSolver] = useState(false);
-  const [solverGfError, setSolverGfError] = useState<string | null>(null);
-  const [isSolving, setIsSolving] = useState(false);
   const [swapPreview, setSwapPreview] = useState<{
     roster: RosterData;
     requester: string;
@@ -1061,14 +1023,12 @@ export default function App() {
     const prev = new Date(currentYear, currentMonth - 1, 1);
     setCurrentMonth(prev.getMonth());
     setCurrentYear(prev.getFullYear());
-    setSolverResult(null);
   }, [currentMonth, currentYear]);
 
   const goToNextMonth = useCallback(() => {
     const next = new Date(currentYear, currentMonth + 1, 1);
     setCurrentMonth(next.getMonth());
     setCurrentYear(next.getFullYear());
-    setSolverResult(null);
   }, [currentMonth, currentYear]);
 
   const hasRosterForCurrentMonth = useMemo(() => {
@@ -1422,456 +1382,37 @@ export default function App() {
             )}
 
             {activeTab === 'solver' && (
-              <div className="w-full px-4 pb-48 pt-4 sm:px-5 lg:px-0 lg:pb-8">
-                {/* Header & Month Navigator */}
-                <div className="mb-4 flex flex-col gap-3">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <h1 className="text-[26px] font-bold tracking-tight sm:text-[30px]">Shift Solver</h1>
-                      <p className="text-[12px] text-zinc-500 dark:text-zinc-400 sm:text-[13px]">
-                        Automated schedule rebalancing
-                      </p>
-                    </div>
-
-                    {/* Month Navigator Pill */}
-                    <div className="flex items-center gap-1 rounded-2xl border border-zinc-950/5 dark:border-white/10 bg-zinc-950/5 dark:bg-white/5 p-1">
-                      <button
-                        type="button"
-                        onClick={goToPreviousMonth}
-                        className="flex size-8 items-center justify-center rounded-xl text-zinc-600 dark:text-zinc-300 hover:bg-zinc-950/5 dark:hover:bg-white/10 active:scale-95 transition-all cursor-pointer"
-                        title="Previous month"
-                      >
-                        <ChevronLeft className="size-4" />
-                      </button>
-                      <span className="px-2 text-[12px] font-semibold text-zinc-700 dark:text-zinc-200 whitespace-nowrap">
-                        {new Intl.DateTimeFormat('en', { month: 'short', year: 'numeric' }).format(new Date(currentYear, currentMonth))}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={goToNextMonth}
-                        className="flex size-8 items-center justify-center rounded-xl text-zinc-600 dark:text-zinc-300 hover:bg-zinc-950/5 dark:hover:bg-white/10 active:scale-95 transition-all cursor-pointer"
-                        title="Next month"
-                      >
-                        <ChevronRight className="size-4" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {!hasRosterForCurrentMonth && (
-                    <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3 text-[12px] text-amber-600 dark:text-amber-400 flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <AlertCircle className="size-4 shrink-0" />
-                        <span className="truncate">No roster for {title}</span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (roster && roster.dateColumns.length > 0) {
-                            const lastCol = roster.dateColumns[roster.dateColumns.length - 1];
-                            const d = new Date(`${lastCol.isoDate}T00:00:00`);
-                            setCurrentMonth(d.getMonth());
-                            setCurrentYear(d.getFullYear());
-                            setSolverResult(null);
-                          }
-                        }}
-                        className="shrink-0 rounded-xl bg-amber-500/20 px-2.5 py-1 text-[11px] font-bold text-amber-600 dark:text-amber-300 hover:bg-amber-500/30 transition-colors cursor-pointer"
-                      >
-                        Jump to Active Month
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Configuration Card: Employee & Target Shift */}
-                  <div className={`p-4 ${GLASS_CARD} space-y-3.5`}>
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="flex size-10 shrink-0 items-center justify-center rounded-2xl bg-blue-500/10 text-blue-600 dark:text-blue-400 font-mono text-[13px] font-bold">
-                          {initials(selectedEmployee)}
-                        </div>
-                        <div className="min-w-0">
-                          <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Employee Profile</p>
-                          <p className="text-[15px] font-bold text-zinc-900 dark:text-zinc-100 truncate" title={selectedEmployee}>
-                            {selectedEmployee}
-                          </p>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setQuery('');
-                          setIsEmployeeDialogOpen(true);
-                        }}
-                        className="shrink-0 rounded-xl bg-zinc-950/5 dark:bg-white/10 px-3 py-1.5 text-[11px] font-bold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-950/10 dark:hover:bg-white/15 transition-colors cursor-pointer"
-                      >
-                        Change
-                      </button>
-                    </div>
-
-                    <div className="border-t border-zinc-950/5 dark:border-white/5 pt-3">
-                      <label className="block text-[10px] font-bold uppercase tracking-wider text-zinc-400 mb-2">
-                        Desired Shift To Work
-                      </label>
-                      <div className={`grid ${isAlexandruStoian ? 'grid-cols-4' : 'grid-cols-3'} gap-1.5`}>
-                        {[
-                          { code: 'M', label: 'Morning' },
-                          { code: 'A', label: 'Afternoon' },
-                          { code: 'N', label: 'Night' },
-                        ].map(({ code, label }) => {
-                          const isSelected = solverTargetShift === code;
-                          return (
-                            <button
-                              key={code}
-                              type="button"
-                              onClick={() => {
-                                setSolverTargetShift(code);
-                                setSolverResult(null);
-                              }}
-                              className={`flex flex-col items-center justify-center py-2 px-1 rounded-xl text-center transition-all cursor-pointer ${
-                                isSelected
-                                  ? 'bg-blue-500 text-white font-bold shadow-md shadow-blue-500/20 scale-[1.02]'
-                                  : 'bg-zinc-950/5 dark:bg-white/5 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-950/10 dark:hover:bg-white/10'
-                              }`}
-                            >
-                              <span className="text-[14px] font-bold leading-none">{code}</span>
-                              <span className="mt-1 text-[10px] opacity-80 truncate">{label}</span>
-                            </button>
-                          );
-                        })}
-                        {isAlexandruStoian && (
-                          <>
-                            <input
-                              ref={gfSolverFileInputRef}
-                              type="file"
-                              accept="image/*"
-                              className="hidden"
-                              onChange={async (e) => {
-                                const file = e.target.files?.[0];
-                                e.target.value = '';
-                                if (!file) return;
-                                setIsParsingGfSolver(true);
-                                setSolverGfError(null);
-                                try {
-                                  const parsed = await parseGirlfriendScheduleImage(file, currentYear, currentMonth);
-                                  setSolverGfSchedule({
-                                    shiftsByDate: parsed.shiftsByDate,
-                                    fileName: file.name,
-                                    confidence: parsed.confidence,
-                                    coloredDaysCount: parsed.coloredDaysCount,
-                                  });
-                                  setSolverTargetShift('GF');
-                                  setSolverSimulationVariant(0);
-                                  if (roster && selectedEmployee) {
-                                    setSolverResult(
-                                      findGfAlignmentTransformationPreview(
-                                        roster,
-                                        selectedEmployee,
-                                        parsed.shiftsByDate,
-                                        currentMonth,
-                                        currentYear,
-                                        0,
-                                      ),
-                                    );
-                                  }
-                                } catch (err) {
-                                  setSolverGfError(err instanceof Error ? err.message : 'Failed to parse GF schedule image.');
-                                } finally {
-                                  setIsParsingGfSolver(false);
-                                }
-                              }}
-                            />
-                            <button
-                              type="button"
-                              disabled={isParsingGfSolver}
-                              onClick={() => {
-                                setSolverTargetShift('GF');
-                                setSolverGfError(null);
-                                gfSolverFileInputRef.current?.click();
-                              }}
-                              className={`flex flex-col items-center justify-center py-2 px-1 rounded-xl text-center transition-all cursor-pointer ${
-                                solverTargetShift === 'GF'
-                                  ? 'bg-pink-500 text-white font-bold shadow-md shadow-pink-500/20 scale-[1.02]'
-                                  : 'bg-pink-500/10 dark:bg-pink-500/15 text-pink-600 dark:text-pink-300 hover:bg-pink-500/20'
-                              }`}
-                              title="Upload her schedule screenshot to calculate shift changes matching her shifts"
-                            >
-                              {isParsingGfSolver ? (
-                                <Loader2 className="size-3.5 animate-spin" />
-                              ) : (
-                                <Heart className="size-3.5" />
-                              )}
-                              <span className="mt-1 text-[10px] font-bold leading-tight truncate">
-                                {isParsingGfSolver ? 'Reading...' : 'GF Schedule'}
-                              </span>
-                            </button>
-                          </>
-                        )}
-                      </div>
-
-                      {isAlexandruStoian && solverTargetShift === 'GF' && (solverGfSchedule || solverGfError) && (
-                        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-pink-500/25 bg-pink-500/10 px-3 py-2 text-[11px]">
-                          {solverGfError ? (
-                            <span className="text-rose-600 dark:text-rose-400 font-medium">{solverGfError}</span>
-                          ) : solverGfSchedule ? (
-                            <>
-                              <span className="text-pink-700 dark:text-pink-300 font-medium truncate">
-                                <Heart className="inline size-3 mr-1 -mt-0.5" />
-                                {solverGfSchedule.fileName} · {solverGfSchedule.confidence} confidence
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => gfSolverFileInputRef.current?.click()}
-                                className="shrink-0 rounded-lg bg-pink-500/20 px-2 py-0.5 font-bold text-pink-700 dark:text-pink-200 hover:bg-pink-500/30 transition-colors cursor-pointer"
-                              >
-                                Re-upload
-                              </button>
-                            </>
-                          ) : null}
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="border-t border-zinc-950/5 dark:border-white/5 pt-3 flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={isSolving}
-                        onClick={() => {
-                          if (!roster || !selectedEmployee || isSolving) return;
-                          if (solverTargetShift === 'GF' && !solverGfSchedule) {
-                            gfSolverFileInputRef.current?.click();
-                            return;
-                          }
-                          setIsSolving(true);
-                          setSolverSimulationVariant(0);
-                          setTimeout(() => {
-                            try {
-                              if (solverTargetShift === 'GF' && solverGfSchedule) {
-                                setSolverResult(
-                                  findGfAlignmentTransformationPreview(
-                                    roster,
-                                    selectedEmployee,
-                                    solverGfSchedule.shiftsByDate,
-                                    currentMonth,
-                                    currentYear,
-                                    0,
-                                  ),
-                                );
-                              } else {
-                                setSolverResult(findShiftTransformationPreview(roster, selectedEmployee, solverTargetShift, currentMonth, currentYear, 0));
-                              }
-                            } finally {
-                              setIsSolving(false);
-                            }
-                          }, 0);
-                        }}
-                        className="flex-1 flex items-center justify-center gap-2 rounded-2xl bg-blue-500 py-3 text-[14px] font-bold text-white shadow-lg shadow-blue-500/25 active:scale-[0.98] transition-all cursor-pointer disabled:opacity-60"
-                      >
-                        {isSolving ? <Loader2 className="size-4 animate-spin" /> : <Sparkles className="size-4" />}
-                        {isSolving ? 'Solving...' : 'Find Solution'}
-                      </button>
-                      {solverResult && (
-                        <button
-                          type="button"
-                          disabled={isSolving}
-                          onClick={() => {
-                            if (!roster || !selectedEmployee || isSolving) return;
-                            const nextVariant = solverSimulationVariant + 1;
-                            setIsSolving(true);
-                            setSolverSimulationVariant(nextVariant);
-                            setTimeout(() => {
-                              try {
-                                if (solverTargetShift === 'GF' && solverGfSchedule) {
-                                  setSolverResult(
-                                    findGfAlignmentTransformationPreview(
-                                      roster,
-                                      selectedEmployee,
-                                      solverGfSchedule.shiftsByDate,
-                                      currentMonth,
-                                      currentYear,
-                                      nextVariant,
-                                    ),
-                                  );
-                                } else {
-                                  setSolverResult(findShiftTransformationPreview(roster, selectedEmployee, solverTargetShift, currentMonth, currentYear, nextVariant));
-                                }
-                              } finally {
-                                setIsSolving(false);
-                              }
-                            }, 0);
-                          }}
-                          className="flex items-center justify-center gap-1.5 rounded-2xl border border-zinc-950/10 dark:border-white/15 px-4 py-3 text-[13px] font-bold text-zinc-700 dark:text-zinc-200 active:scale-[0.98] transition-all cursor-pointer hover:bg-zinc-950/5 dark:hover:bg-white/5 disabled:opacity-60"
-                          title="Try alternative swap path"
-                        >
-                          {isSolving ? <Loader2 className="size-3.5 animate-spin" /> : <RotateCcw className="size-3.5" />}
-                          Alternative
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                {solverResult && (
-                  <div className="space-y-4">
-                    {/* Clean Status Card */}
-                    <div className={`p-4 rounded-2xl border ${
-                      solverResult.possible
-                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-                        : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-400'
-                    }`}>
-                      <div className="flex items-center gap-2 font-bold text-[15px]">
-                        {solverResult.possible ? <CheckCircle2 className="size-5 shrink-0 text-emerald-500" /> : <AlertCircle className="size-5 shrink-0 text-rose-500" />}
-                        <span>{solverResult.possible ? 'Solution Available' : 'No Solution Found'}</span>
-                      </div>
-                      <p className="mt-1.5 text-[12px] leading-relaxed opacity-90">
-                        {solverResult.summary}
-                      </p>
-                    </div>
-
-                    {/* Swaps List */}
-                    {solverResult.swaps.length > 0 && (
-                      <div className={`p-4 ${GLASS_CARD}`}>
-                        <div className="flex items-center justify-between mb-3">
-                          <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
-                            Recommended Swaps ({solverResult.swaps.length})
-                          </span>
-                          <span className="text-[10px] text-zinc-400 font-mono">
-                            {solverResult.swaps.filter(s => s.status === 'good').length} optimal
-                          </span>
-                        </div>
-
-                        <div className="space-y-2.5">
-                          {solverResult.swaps.map((swap, index) => (
-                            <div
-                              key={`${swap.isoDate}-${swap.otherEmployee}-${index}`}
-                              className="rounded-2xl border border-zinc-950/5 dark:border-white/5 bg-zinc-950/[0.03] dark:bg-white/5 p-3 text-[13px]"
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <div className="flex items-center gap-2 min-w-0">
-                                  <div className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-zinc-950/10 dark:bg-white/10 text-[10px] font-bold">
-                                    {initials(swap.otherEmployee)}
-                                  </div>
-                                  <span className="font-semibold truncate text-zinc-900 dark:text-zinc-100">
-                                    {swap.otherEmployee}
-                                  </span>
-                                </div>
-                                <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                                  swap.status === 'good'
-                                    ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                                    : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                                }`}>
-                                  {swap.type === 'WHOLE_BLOCK'
-                                    ? swap.adjustmentNote?.startsWith('Shifted')
-                                      ? 'Shifted Block'
-                                      : 'Full Block'
-                                    : swap.type === 'PARTIAL_BLOCK'
-                                      ? 'Partial Block'
-                                      : 'Single Day'}
-                                </span>
-                              </div>
-
-                              <p className="mt-2 text-[12px] font-medium text-zinc-700 dark:text-zinc-200 leading-snug">
-                                {formatRequiredSwap(swap)}
-                              </p>
-
-                              <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] font-mono">
-                                <span className="rounded bg-blue-500/10 px-2 py-0.5 text-blue-600 dark:text-blue-400 font-bold">
-                                  {shiftLabel(swap.from)} → {shiftLabel(swap.to)}
-                                </span>
-                                {swap.adjustmentNote && (
-                                  <span className="rounded bg-amber-500/10 px-2 py-0.5 text-amber-600 dark:text-amber-400 font-sans text-[10px]">
-                                    {swap.adjustmentNote}
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Rendered Preview Grid */}
-                    <div className={`overflow-hidden ${GLASS_CARD}`}>
-                      <div className="flex items-center justify-between border-b border-zinc-950/5 dark:border-white/5 px-4 py-3">
-                        <div>
-                          <h3 className="text-[13px] font-bold text-zinc-900 dark:text-zinc-100">
-                            Transformed Schedule Preview
-                          </h3>
-                          <p className="text-[11px] text-zinc-400">
-                            {title} · Blue rings indicate swapped shifts
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="w-full">
-                        <div className="grid grid-cols-7 border-b border-zinc-950/5 dark:border-white/5 bg-zinc-950/[0.02] dark:bg-white/[0.02] text-center text-[10px] font-semibold text-zinc-400">
-                          {['M', 'T', 'W', 'T', 'F', 'S', 'S'].map((day, i) => (
-                            <div key={`${day}-${i}`} className="py-2">{day}</div>
-                          ))}
-                        </div>
-
-                        <div className="grid grid-cols-7 text-center">
-                          {monthDays(currentMonth, currentYear).map((day, idx) => {
-                            const dayIso = iso(day);
-                            const finalShift = shiftKey(solverResult.finalRoster[selectedEmployee]?.[dayIso] ?? 'OFF');
-                            const origShift = shiftKey(roster?.rows[selectedEmployee]?.[dayIso] ?? 'OFF');
-                            const isCurrentMonth = day.getMonth() === currentMonth;
-                            const sourceSwap = isCurrentMonth && finalShift !== origShift;
-                            const isOff = finalShift === 'OFF';
-                            const colors = colorFor(finalShift);
-                            const isRightColumn = (idx + 1) % 7 === 0;
-
-                            return (
-                              <div
-                                key={dayIso}
-                                className={`flex flex-col items-center justify-center p-1 min-h-[46px] sm:min-h-[50px] border-b ${
-                                  !isRightColumn ? 'border-r' : ''
-                                } border-zinc-950/[0.05] dark:border-white/[0.06] transition-colors ${
-                                  !isCurrentMonth
-                                    ? 'opacity-25 bg-zinc-950/[0.02] dark:bg-white/[0.02]'
-                                    : sourceSwap
-                                    ? 'bg-blue-500/10 dark:bg-blue-500/15'
-                                    : ''
-                                }`}
-                              >
-                                <span className={`text-[12px] font-semibold ${
-                                  isCurrentMonth
-                                    ? 'text-zinc-800 dark:text-zinc-200'
-                                    : 'text-zinc-400 dark:text-zinc-500'
-                                }`}>
-                                  {day.getDate()}
-                                </span>
-                                {isOff ? (
-                                  <span className="mt-1 size-1.5 rounded-full bg-zinc-300 dark:bg-zinc-600" />
-                                ) : (
-                                  <span
-                                    className={`mt-0.5 inline-flex items-center justify-center rounded-full px-1.5 py-[1px] text-[9px] font-bold leading-none ${colors.bg} ${colors.text} ${
-                                      sourceSwap ? 'ring-2 ring-blue-500 font-extrabold shadow-sm' : ''
-                                    }`}
-                                  >
-                                    {finalShift}
-                                  </span>
-                                )}
-                                {isCurrentMonth && solverTargetShift === 'GF' && solverGfSchedule?.shiftsByDate[dayIso] && (
-                                  <span
-                                    className={`mt-0.5 text-[8px] font-semibold leading-none ${
-                                      finalShift === solverGfSchedule.shiftsByDate[dayIso]
-                                        ? 'text-emerald-600 dark:text-emerald-400'
-                                        : 'text-pink-500/80 dark:text-pink-400/80'
-                                    }`}
-                                  >
-                                    GF:{solverGfSchedule.shiftsByDate[dayIso]}
-                                  </span>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
+              <SolverTab
+                roster={roster}
+                currentMonth={currentMonth}
+                currentYear={currentYear}
+                selectedEmployee={selectedEmployee}
+                authenticatedEmployee={authenticatedEmployee}
+                isAlexandruStoian={isAlexandruStoian}
+                glassCardClass={GLASS_CARD}
+                onOpenEmployeePicker={() => {
+                  setQuery('');
+                  setIsEmployeeDialogOpen(true);
+                }}
+                onPrevMonth={goToPreviousMonth}
+                onNextMonth={goToNextMonth}
+                onJumpToMonth={(month, year) => {
+                  setCurrentMonth(month);
+                  setCurrentYear(year);
+                }}
+                onPreviewSwap={({ rows, partner, groupLabel, note }) => {
+                  if (!roster) return;
+                  setSwapPreview({
+                    roster: { ...roster, rows },
+                    requester: selectedEmployee,
+                    partner,
+                    groupLabel,
+                    note,
+                  });
+                  setActiveTab('calendar');
+                }}
+              />
             )}
-
             {activeTab === 'builder' && (
               <div className="w-full px-4 pb-48 pt-4 sm:px-5 lg:px-0 lg:pb-8">
                 {/* Mobile Fallback Notice */}
