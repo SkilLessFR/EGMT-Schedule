@@ -2657,9 +2657,19 @@ export default function App() {
               }}
               onPreviewOnCalendar={(previewRows, partner, groupLabel, note) => {
                 if (!roster) return;
+                const targetOwner = authenticatedEmployee || selectedEmployee;
+                const swapIsoDate = selectedSwapRequest.preview?.changes?.[0]?.date || selectedSwapRequest.date;
+                const swapDateObj = swapIsoDate ? new Date(`${swapIsoDate}T00:00:00`) : null;
+                if (swapDateObj && !Number.isNaN(swapDateObj.getTime())) {
+                  setCurrentMonth(swapDateObj.getMonth());
+                  setCurrentYear(swapDateObj.getFullYear());
+                }
+                if (targetOwner) {
+                  setSelectedEmployee(targetOwner);
+                }
                 setSwapPreview({
                   roster: { ...roster, rows: previewRows },
-                  requester: authenticatedEmployee || selectedEmployee,
+                  requester: targetOwner,
                   partner,
                   groupLabel,
                   note,
