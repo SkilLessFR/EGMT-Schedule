@@ -1,4 +1,22 @@
-import { shiftKey, ROMANIAN_HOLIDAYS } from '../scheduleUtils';
+/** Official Romanian statutory public holidays (2026 & 2027). */
+export const ROMANIAN_HOLIDAYS = new Set<string>([
+  // 2026
+  '2026-01-01', '2026-01-02', '2026-01-06', '2026-01-07', '2026-01-24',
+  '2026-04-10', '2026-04-12', '2026-04-13', '2026-05-01', '2026-05-31',
+  '2026-06-01', '2026-08-15', '2026-11-30', '2026-12-01', '2026-12-25', '2026-12-26',
+  // 2027
+  '2027-01-01', '2027-01-02', '2027-01-06', '2027-01-07', '2027-01-24',
+  '2027-04-30', '2027-05-01', '2027-05-02', '2027-05-03', '2027-06-01',
+  '2027-06-20', '2027-06-21', '2027-08-15', '2027-11-30', '2027-12-01',
+  '2027-12-25', '2027-12-26',
+]);
+
+const OFF_SHIFT_ALIASES = new Set(['OFF', 'AD']);
+
+export function shiftKey(shift: string): string {
+  const code = shift.trim().toUpperCase();
+  return OFF_SHIFT_ALIASES.has(code) ? 'OFF' : code;
+}
 
 export const FIXED_MID_EMPLOYEES = [
   'Palade Alexandru-Ionut'
@@ -13,7 +31,6 @@ export const NON_ROTATING_EMPLOYEES = [
   ...FIXED_WEEKDAY_MA_EMPLOYEES
 ];
 
-export { ROMANIAN_HOLIDAYS, shiftKey };
 export const ROMANIAN_HOLIDAYS_2026 = ROMANIAN_HOLIDAYS;
 
 // Extra non-statutory dates on which fixed staff (Palade, Tir George) are scheduled OFF

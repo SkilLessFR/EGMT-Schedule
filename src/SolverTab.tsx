@@ -1,9 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
-  AlertTriangle,
-  ArrowRight,
-  Calendar,
   Check,
   CheckCircle2,
   ChevronLeft,
@@ -12,12 +9,8 @@ import {
   Heart,
   Loader2,
   Send,
-  ShieldCheck,
   Sparkles,
-  Target,
-  Trash2,
   UploadCloud,
-  X,
 } from 'lucide-react';
 import type { RosterData } from './types';
 import {
@@ -26,13 +19,11 @@ import {
   initials,
   isNationalHoliday,
   shiftKey,
-  shiftLabel,
 } from './scheduleUtils';
 import { parseGirlfriendScheduleImage, type ParsedGfShift } from './gfScheduleParser';
 import { sendSwapNotificationRequest } from './swapNotificationService';
 import {
   solveShiftGoalsAsync,
-  type ShiftCounts,
   type ShiftSolverResult,
   type SolverGoalMode,
   type SolverSolution,
@@ -62,10 +53,8 @@ export interface SolverTabProps {
 }
 
 type DateGoalShift = 'OFF' | 'M' | 'A' | 'N';
-type CalendarDiffMode = 'diff' | 'after' | 'before';
 
 const DATE_GOAL_CYCLE: (DateGoalShift | null)[] = [null, 'OFF', 'M', 'A', 'N'];
-
 const WEEKDAY_HEADERS = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
 
 function buildMonthGridDays(month: number, year: number): Date[] {
@@ -82,37 +71,16 @@ function toIsoDate(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
-function formatShortDate(isoDate: string): string {
-  const d = new Date(`${isoDate}T00:00:00`);
-  if (Number.isNaN(d.getTime())) return isoDate;
-  return new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric' }).format(d);
-}
-
-function formatSwapTypeLabel(type: SolverSwapStep['type']): string {
-  switch (type) {
-    case 'WHOLE_BLOCK':
-      return 'Full Block';
-    case 'PARTIAL_BLOCK':
-      return 'Partial Block';
-    case 'PAIRED_SWAP':
-      return 'Paired Swap';
-    case 'DAY_ONLY':
-      return 'Single Day';
-    default:
-      return 'Swap';
-  }
-}
-
 function goalBadgeClasses(goal: DateGoalShift): string {
   switch (goal) {
     case 'M':
-      return 'bg-green-500 text-white shadow-sm shadow-green-500/25';
+      return 'bg-green-500 text-white';
     case 'A':
-      return 'bg-orange-500 text-white shadow-sm shadow-orange-500/25';
+      return 'bg-orange-500 text-white';
     case 'N':
-      return 'bg-purple-500 text-white shadow-sm shadow-purple-500/25';
+      return 'bg-purple-500 text-white';
     case 'OFF':
-      return 'bg-sky-500 text-white shadow-sm shadow-sky-500/25';
+      return 'bg-blue-500 text-white';
   }
 }
 
@@ -139,18 +107,14 @@ export default function SolverTab({
   const [gfSchedule, setGfSchedule] = useState<{
     shiftsByDate: Record<string, ParsedGfShift>;
     fileName: string;
-    confidence: 'high' | 'medium' | 'low';
-    coloredDaysCount: number;
   } | null>(null);
   const [isParsingGf, setIsParsingGf] = useState(false);
   const [gfError, setGfError] = useState<string | null>(null);
 
   // Solver execution state
   const [isSolving, setIsSolving] = useState(false);
-  const [progress, setProgress] = useState<{ depth: number; evaluated: number; bestScore: number } | null>(null);
   const [solverResult, setSolverResult] = useState<ShiftSolverResult | null>(null);
   const [selectedSolutionIdx, setSelectedSolutionIdx] = useState(0);
-  const [calendarDiffMode, setCalendarDiffMode] = useState<CalendarDiffMode>('diff');
   const abortControllerRef = useRef<AbortController | null>(null);
 
   // Swap request send tracking
@@ -168,7 +132,6 @@ export default function SolverTab({
   useEffect(() => {
     abortControllerRef.current?.abort();
     setIsSolving(false);
-    setProgress(null);
     setSolverResult(null);
     setSelectedSolutionIdx(0);
     setDateGoals({});
@@ -201,11 +164,7 @@ export default function SolverTab({
   }, [roster, currentMonth, currentYear]);
 
   const gridDays = useMemo(() => buildMonthGridDays(currentMonth, currentYear), [currentMonth, currentYear]);
-
-  const sortedDateGoalEntries = useMemo(
-    () => Object.entries(dateGoals).sort(([a], [b]) => a.localeCompare(b)),
-    [dateGoals],
-  );
+  const pickedDaysCount = useMemo(() => Object.keys(dateGoals).length, [dateGoals]);
 
   const activeSolution: SolverSolution | null = useMemo(() => {
     if (!solverResult || solverResult.solutions.length === 0) return null;
@@ -213,21 +172,22 @@ export default function SolverTab({
   }, [solverResult, selectedSolutionIdx]);
 
   const runSolver = useCallback(
-    async (overrideGfShifts?: Record<string, ParsedGfShift>) => {
+    async (overrideGfShifts?: Record<string, ParsedGfShift>, modeOverride?: SolverGoalMode) => {
       if (!roster || !selectedEmployee) return;
+      const effectiveMode = modeOverride ?? goalMode;
 
-      if (goalMode === 'GF_ALIGNMENT' && !overrideGfShifts && !gfSchedule) {
+      if (effectiveMode === 'GF_ALIGNMENT' && !overrideGfShifts && !gfSchedule) {
         gfFileInputRef.current?.click();
         return;
       }
 
-      if (goalMode === 'DATE_GOALS' && Object.keys(dateGoals).length === 0) {
+      if (effectiveMode === 'DATE_GOALS' && Object.keys(dateGoals).length === 0) {
         setSolverResult({
           possible: false,
           mode: 'DATE_GOALS',
           solutions: [],
           elapsedMs: 0,
-          error: 'Select at least one day on the calendar grid below to set a target shift or OFF day.',
+          error: 'Tap at least one day on the calendar to pick a shift or OFF day.',
         });
         return;
       }
@@ -237,7 +197,6 @@ export default function SolverTab({
       abortControllerRef.current = controller;
 
       setIsSolving(true);
-      setProgress({ depth: 0, evaluated: 0, bestScore: 0 });
       setSolverResult(null);
       setSelectedSolutionIdx(0);
       setSentStepKeys({});
@@ -248,21 +207,16 @@ export default function SolverTab({
           employee: selectedEmployee,
           month: currentMonth,
           year: currentYear,
-          mode: goalMode,
-          targetShift: goalMode === 'SHIFT_FOCUS' ? targetShift : undefined,
-          dateGoals: goalMode === 'DATE_GOALS' ? dateGoals : undefined,
+          mode: effectiveMode,
+          targetShift: effectiveMode === 'SHIFT_FOCUS' ? targetShift : undefined,
+          dateGoals: effectiveMode === 'DATE_GOALS' ? dateGoals : undefined,
           gfShiftsByDate:
-            goalMode === 'GF_ALIGNMENT' ? (overrideGfShifts ?? gfSchedule?.shiftsByDate) : undefined,
+            effectiveMode === 'GF_ALIGNMENT' ? (overrideGfShifts ?? gfSchedule?.shiftsByDate) : undefined,
           beamWidth: 6,
           maxDepth: 6,
           timeBudgetMs: 1800,
           maxSolutions: 4,
           signal: controller.signal,
-          onProgress: (info) => {
-            if (!controller.signal.aborted) {
-              setProgress(info);
-            }
-          },
         });
 
         if (!controller.signal.aborted) {
@@ -272,10 +226,10 @@ export default function SolverTab({
         if (!controller.signal.aborted) {
           setSolverResult({
             possible: false,
-            mode: goalMode,
+            mode: effectiveMode,
             solutions: [],
             elapsedMs: 0,
-            error: err instanceof Error ? err.message : 'Solver failed unexpectedly.',
+            error: err instanceof Error ? err.message : 'Something went wrong while finding swaps.',
           });
         }
       } finally {
@@ -316,14 +270,11 @@ export default function SolverTab({
       setGfSchedule({
         shiftsByDate: parsed.shiftsByDate,
         fileName: file.name,
-        confidence: parsed.confidence,
-        coloredDaysCount: parsed.coloredDaysCount,
       });
       setGoalMode('GF_ALIGNMENT');
-      // Auto-solve immediately with freshly parsed schedule
-      await runSolver(parsed.shiftsByDate);
+      await runSolver(parsed.shiftsByDate, 'GF_ALIGNMENT');
     } catch (err) {
-      setGfError(err instanceof Error ? err.message : 'Failed to parse GF schedule image.');
+      setGfError(err instanceof Error ? err.message : 'Could not read that schedule image.');
     } finally {
       setIsParsingGf(false);
     }
@@ -364,435 +315,365 @@ export default function SolverTab({
     }
   };
 
+  const isGfMode = isAlexandruStoian && goalMode === 'GF_ALIGNMENT';
+  const hasMultipleSolutions = Boolean(solverResult?.possible && solverResult.solutions.length > 1);
+
   return (
-    <div className="w-full px-4 pb-48 pt-4 sm:px-5 lg:px-0 lg:pb-8">
-      {/* Header & Month Navigator */}
-      <div className="mb-4 flex flex-col gap-3">
-        <div className="flex items-center justify-between gap-2">
-          <div>
-            <h1 className="text-[26px] font-bold tracking-tight sm:text-[30px]">Shift Solver</h1>
-            <p className="text-[12px] text-zinc-500 dark:text-zinc-400 sm:text-[13px]">
-              Multi-step rule-compliant schedule rebalancing
+    <div className="mx-auto w-full max-w-2xl px-4 pb-44 pt-5 sm:px-5 lg:px-0 lg:pb-10 space-y-5">
+      {/* Header & Month Switcher */}
+      <div className="flex items-center justify-between gap-3">
+        <h1 className="text-[28px] font-bold tracking-tight text-zinc-900 dark:text-white">
+          Shift Solver
+        </h1>
+
+        <div className="flex items-center gap-0.5 rounded-full border border-zinc-950/10 dark:border-white/10 bg-zinc-950/[0.04] dark:bg-white/[0.06] p-1">
+          <button
+            type="button"
+            onClick={onPrevMonth}
+            className="flex size-7 items-center justify-center rounded-full text-zinc-600 dark:text-zinc-300 hover:bg-white/80 dark:hover:bg-white/10 active:scale-95 transition-all cursor-pointer"
+            title="Previous month"
+          >
+            <ChevronLeft className="size-4" />
+          </button>
+          <span className="px-2.5 text-[13px] font-semibold text-zinc-800 dark:text-zinc-100 whitespace-nowrap">
+            {shortMonthTitle}
+          </span>
+          <button
+            type="button"
+            onClick={onNextMonth}
+            className="flex size-7 items-center justify-center rounded-full text-zinc-600 dark:text-zinc-300 hover:bg-white/80 dark:hover:bg-white/10 active:scale-95 transition-all cursor-pointer"
+            title="Next month"
+          >
+            <ChevronRight className="size-4" />
+          </button>
+        </div>
+      </div>
+
+      {!hasRosterForCurrentMonth && (
+        <div className="flex items-center justify-between gap-3 rounded-2xl border border-amber-500/25 bg-amber-500/10 px-4 py-3 text-[13px] text-amber-700 dark:text-amber-300">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="size-4 shrink-0" />
+            <span className="truncate">No schedule loaded for {monthTitle}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              if (roster && roster.dateColumns.length > 0) {
+                const lastCol = roster.dateColumns[roster.dateColumns.length - 1];
+                const d = new Date(`${lastCol.isoDate}T00:00:00`);
+                onJumpToMonth(d.getMonth(), d.getFullYear());
+              }
+            }}
+            className="shrink-0 rounded-full bg-amber-500/20 px-3 py-1 text-[12px] font-semibold hover:bg-amber-500/30 transition-colors cursor-pointer"
+          >
+            Jump to Active
+          </button>
+        </div>
+      )}
+
+      {/* Simple Setup Card */}
+      <div className={`rounded-2xl ${glassCardClass} divide-y divide-zinc-950/5 dark:divide-white/5`}>
+        {/* Employee Row */}
+        <div className="flex items-center justify-between gap-3 px-4 py-3.5">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-full bg-blue-500/15 text-[12px] font-bold text-blue-600 dark:text-blue-400">
+              {initials(selectedEmployee)}
+            </div>
+            <p className="truncate text-[15px] font-semibold text-zinc-900 dark:text-zinc-100" title={selectedEmployee}>
+              {selectedEmployee}
             </p>
           </div>
-
-          <div className="flex items-center gap-1 rounded-2xl border border-zinc-950/5 dark:border-white/10 bg-zinc-950/5 dark:bg-white/5 p-1">
-            <button
-              type="button"
-              onClick={onPrevMonth}
-              className="flex size-8 items-center justify-center rounded-xl text-zinc-600 dark:text-zinc-300 hover:bg-zinc-950/5 dark:hover:bg-white/10 active:scale-95 transition-all cursor-pointer"
-              title="Previous month"
-            >
-              <ChevronLeft className="size-4" />
-            </button>
-            <span className="px-2 text-[12px] font-semibold text-zinc-700 dark:text-zinc-200 whitespace-nowrap">
-              {shortMonthTitle}
-            </span>
-            <button
-              type="button"
-              onClick={onNextMonth}
-              className="flex size-8 items-center justify-center rounded-xl text-zinc-600 dark:text-zinc-300 hover:bg-zinc-950/5 dark:hover:bg-white/10 active:scale-95 transition-all cursor-pointer"
-              title="Next month"
-            >
-              <ChevronRight className="size-4" />
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={onOpenEmployeePicker}
+            className="shrink-0 rounded-full bg-zinc-950/[0.06] dark:bg-white/10 px-3 py-1 text-[12px] font-semibold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-950/10 dark:hover:bg-white/15 active:scale-95 transition-all cursor-pointer"
+          >
+            Change
+          </button>
         </div>
 
-        {!hasRosterForCurrentMonth && (
-          <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3 text-[12px] text-amber-600 dark:text-amber-400 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <AlertCircle className="size-4 shrink-0" />
-              <span className="truncate">No roster for {monthTitle}</span>
-            </div>
+        {/* Goal Selector Row */}
+        <div className="p-4 space-y-3.5">
+          <div className="flex items-center gap-1.5 rounded-xl bg-zinc-950/[0.05] dark:bg-white/[0.06] p-1">
+            {([
+              { code: 'M', label: 'M', title: 'Morning' },
+              { code: 'A', label: 'A', title: 'Afternoon' },
+              { code: 'N', label: 'N', title: 'Night' },
+            ] as const).map(({ code, label, title }) => {
+              const active = goalMode === 'SHIFT_FOCUS' && targetShift === code;
+              return (
+                <button
+                  key={code}
+                  type="button"
+                  title={title}
+                  onClick={() => {
+                    setGoalMode('SHIFT_FOCUS');
+                    setTargetShift(code);
+                    setSolverResult(null);
+                  }}
+                  className={`flex-1 rounded-lg py-2 text-[13px] font-semibold transition-all cursor-pointer ${
+                    active
+                      ? 'bg-blue-500 text-white shadow-sm'
+                      : 'text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white'
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+
             <button
               type="button"
               onClick={() => {
-                if (roster && roster.dateColumns.length > 0) {
-                  const lastCol = roster.dateColumns[roster.dateColumns.length - 1];
-                  const d = new Date(`${lastCol.isoDate}T00:00:00`);
-                  onJumpToMonth(d.getMonth(), d.getFullYear());
-                }
+                setGoalMode('DATE_GOALS');
+                setSolverResult(null);
               }}
-              className="shrink-0 rounded-xl bg-amber-500/20 px-2.5 py-1 text-[11px] font-bold text-amber-600 dark:text-amber-300 hover:bg-amber-500/30 transition-colors cursor-pointer"
+              className={`flex-[1.5] rounded-lg py-2 px-2 text-[13px] font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                goalMode === 'DATE_GOALS'
+                  ? 'bg-blue-500 text-white shadow-sm'
+                  : 'text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white'
+              }`}
             >
-              Jump to Active Month
+              Pick Days{pickedDaysCount > 0 ? ` (${pickedDaysCount})` : ''}
             </button>
-          </div>
-        )}
 
-        {/* Configuration Card */}
-        <div className={`p-4 ${glassCardClass} space-y-4`}>
-          {/* Employee Profile Row */}
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="flex size-10 shrink-0 items-center justify-center rounded-2xl bg-blue-500/10 text-blue-600 dark:text-blue-400 font-mono text-[13px] font-bold">
-                {initials(selectedEmployee)}
-              </div>
-              <div className="min-w-0">
-                <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
-                  Employee Profile
-                </p>
-                <p className="text-[15px] font-bold text-zinc-900 dark:text-zinc-100 truncate" title={selectedEmployee}>
-                  {selectedEmployee}
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={onOpenEmployeePicker}
-              className="shrink-0 rounded-xl bg-zinc-950/5 dark:bg-white/10 px-3 py-1.5 text-[11px] font-bold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-950/10 dark:hover:bg-white/15 transition-colors cursor-pointer"
-            >
-              Change
-            </button>
-          </div>
-
-          {/* Goal Mode Segmented Tabs */}
-          <div className="border-t border-zinc-950/5 dark:border-white/5 pt-3.5">
-            <label className="block text-[10px] font-bold uppercase tracking-wider text-zinc-400 mb-2">
-              Optimization Goal
-            </label>
-            <div className={`grid ${isAlexandruStoian ? 'grid-cols-3' : 'grid-cols-2'} gap-1.5 rounded-2xl bg-zinc-950/5 dark:bg-white/5 p-1`}>
+            {isAlexandruStoian && (
               <button
                 type="button"
                 onClick={() => {
-                  setGoalMode('SHIFT_FOCUS');
+                  setGoalMode('GF_ALIGNMENT');
                   setSolverResult(null);
+                  setGfError(null);
+                  gfFileInputRef.current?.click();
                 }}
-                className={`flex items-center justify-center gap-1.5 rounded-xl py-2 px-2 text-[12px] font-bold transition-all cursor-pointer ${
-                  goalMode === 'SHIFT_FOCUS'
-                    ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-sm'
-                    : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
+                className={`flex items-center justify-center gap-1 rounded-lg py-2 px-3 text-[13px] font-semibold transition-all cursor-pointer ${
+                  goalMode === 'GF_ALIGNMENT'
+                    ? 'bg-pink-500 text-white shadow-sm'
+                    : 'text-pink-600 dark:text-pink-400 hover:bg-pink-500/10'
                 }`}
+                title="GF Schedule"
               >
-                <Sparkles className="size-3.5 shrink-0" />
-                <span className="truncate">Shift Focus</span>
+                <Heart className="size-3.5 shrink-0" />
+                <span>GF</span>
               </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setGoalMode('DATE_GOALS');
-                  setSolverResult(null);
-                }}
-                className={`flex items-center justify-center gap-1.5 rounded-xl py-2 px-2 text-[12px] font-bold transition-all cursor-pointer ${
-                  goalMode === 'DATE_GOALS'
-                    ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-sm'
-                    : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
-                }`}
-              >
-                <Target className="size-3.5 shrink-0" />
-                <span className="truncate">
-                  Date / OFF{sortedDateGoalEntries.length > 0 ? ` (${sortedDateGoalEntries.length})` : ''}
-                </span>
-              </button>
-
-              {isAlexandruStoian && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setGoalMode('GF_ALIGNMENT');
-                    setSolverResult(null);
-                  }}
-                  className={`flex items-center justify-center gap-1.5 rounded-xl py-2 px-2 text-[12px] font-bold transition-all cursor-pointer ${
-                    goalMode === 'GF_ALIGNMENT'
-                      ? 'bg-pink-500 text-white shadow-sm shadow-pink-500/25'
-                      : 'text-pink-600 dark:text-pink-300 hover:bg-pink-500/10'
-                  }`}
-                >
-                  <Heart className="size-3.5 shrink-0" />
-                  <span className="truncate">GF Schedule</span>
-                </button>
-              )}
-            </div>
-
-            {/* Mode-Specific Controls */}
-            {goalMode === 'SHIFT_FOCUS' && (
-              <div className="mt-3 grid grid-cols-3 gap-2">
-                {([
-                  { code: 'M', label: 'Morning', sub: '06:00–14:00' },
-                  { code: 'A', label: 'Afternoon', sub: '14:00–22:00' },
-                  { code: 'N', label: 'Night', sub: '22:00–06:00' },
-                ] as const).map(({ code, label, sub }) => {
-                  const isSelected = targetShift === code;
-                  return (
-                    <button
-                      key={code}
-                      type="button"
-                      onClick={() => {
-                        setTargetShift(code);
-                        setSolverResult(null);
-                      }}
-                      className={`flex flex-col items-center justify-center py-2.5 px-2 rounded-xl text-center transition-all cursor-pointer ${
-                        isSelected
-                          ? 'bg-blue-500 text-white font-bold shadow-md shadow-blue-500/20 scale-[1.02]'
-                          : 'bg-zinc-950/5 dark:bg-white/5 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-950/10 dark:hover:bg-white/10'
-                      }`}
-                    >
-                      <span className="text-[15px] font-bold leading-none">{code}</span>
-                      <span className="mt-1 text-[11px] font-semibold leading-tight">{label}</span>
-                      <span className="mt-0.5 text-[9px] opacity-75">{sub}</span>
-                    </button>
-                  );
-                })}
-              </div>
             )}
+          </div>
 
-            {goalMode === 'DATE_GOALS' && (
-              <div className="mt-3 space-y-3">
-                <div className="flex items-center justify-between text-[11px] text-zinc-500 dark:text-zinc-400">
-                  <span>Tap any day to cycle: None → OFF → M → A → N</span>
-                  {sortedDateGoalEntries.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDateGoals({});
-                        setSolverResult(null);
-                      }}
-                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-rose-500 hover:text-rose-400 cursor-pointer"
-                    >
-                      <Trash2 className="size-3" />
-                      Clear all
-                    </button>
-                  )}
-                </div>
+          {/* Hidden GF file input */}
+          {isAlexandruStoian && (
+            <input
+              ref={gfFileInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (!file) return;
+                await handleGfUpload(file);
+              }}
+            />
+          )}
 
-                {/* Compact Interactive Month Grid */}
-                <div className="overflow-hidden rounded-2xl border border-zinc-950/10 dark:border-white/10 bg-zinc-950/[0.02] dark:bg-white/[0.02]">
-                  <div className="grid grid-cols-7 border-b border-zinc-950/5 dark:border-white/5 text-center text-[10px] font-semibold text-zinc-400">
-                    {WEEKDAY_HEADERS.map((d, idx) => (
-                      <div key={`${d}-${idx}`} className="py-1.5">
-                        {d}
-                      </div>
-                    ))}
-                  </div>
-                  <div className="grid grid-cols-7">
-                    {gridDays.map((day, idx) => {
-                      const dayIso = toIsoDate(day);
-                      const inMonth = day.getMonth() === currentMonth;
-                      const goal = dateGoals[dayIso];
-                      const currentShift = shiftKey(roster?.rows[selectedEmployee]?.[dayIso] ?? 'OFF');
-                      const isRightCol = (idx + 1) % 7 === 0;
-                      const isHoliday = isNationalHoliday(dayIso);
-
-                      return (
-                        <button
-                          key={dayIso}
-                          type="button"
-                          disabled={!inMonth}
-                          onClick={() => inMonth && handleCycleDateGoal(dayIso)}
-                          className={`flex flex-col items-center justify-center py-1.5 px-0.5 min-h-[46px] border-b ${
-                            !isRightCol ? 'border-r' : ''
-                          } border-zinc-950/[0.05] dark:border-white/[0.05] transition-colors ${
-                            !inMonth
-                              ? 'opacity-20 cursor-default'
-                              : goal
-                              ? 'bg-blue-500/10 dark:bg-blue-500/15 cursor-pointer'
-                              : 'hover:bg-zinc-950/5 dark:hover:bg-white/5 cursor-pointer'
-                          }`}
-                        >
-                          <span
-                            className={`text-[11px] font-semibold leading-none ${
-                              isHoliday
-                                ? 'text-red-500 font-bold'
-                                : 'text-zinc-700 dark:text-zinc-300'
-                            }`}
-                          >
-                            {day.getDate()}
-                          </span>
-
-                          {inMonth && (
-                            goal ? (
-                              <span
-                                className={`mt-1 rounded-full px-1.5 py-[1px] text-[9px] font-extrabold leading-none ${goalBadgeClasses(goal)}`}
-                              >
-                                {goal}
-                              </span>
-                            ) : (
-                              <span className="mt-1 text-[9px] font-medium text-zinc-400 dark:text-zinc-500 leading-none">
-                                {currentShift === 'OFF' ? '·' : currentShift}
-                              </span>
-                            )
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Selected Goal Chips */}
-                {sortedDateGoalEntries.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {sortedDateGoalEntries.map(([dayIso, goal]) => (
-                      <span
-                        key={dayIso}
-                        className="inline-flex items-center gap-1.5 rounded-full border border-zinc-950/10 dark:border-white/10 bg-zinc-950/5 dark:bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-zinc-700 dark:text-zinc-200"
-                      >
-                        <span>{formatShortDate(dayIso)}:</span>
-                        <span className={`rounded-full px-1.5 py-0.5 text-[9px] font-extrabold ${goalBadgeClasses(goal)}`}>
-                          {goal}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDateGoals((prev) => {
-                              const next = { ...prev };
-                              delete next[dayIso];
-                              return next;
-                            });
-                            setSolverResult(null);
-                          }}
-                          className="text-zinc-400 hover:text-zinc-700 dark:hover:text-white cursor-pointer"
-                          title="Remove date goal"
-                        >
-                          <X className="size-3" />
-                        </button>
-                      </span>
-                    ))}
-                  </div>
+          {/* Pick Days Mini Calendar */}
+          {goalMode === 'DATE_GOALS' && (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between px-0.5 text-[12px] text-zinc-500 dark:text-zinc-400">
+                <span>Tap a day: OFF → M → A → N</span>
+                {pickedDaysCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDateGoals({});
+                      setSolverResult(null);
+                    }}
+                    className="font-semibold text-blue-500 hover:text-blue-400 cursor-pointer"
+                  >
+                    Clear
+                  </button>
                 )}
               </div>
-            )}
 
-            {isAlexandruStoian && goalMode === 'GF_ALIGNMENT' && (
-              <div className="mt-3 space-y-2.5">
-                <input
-                  ref={gfFileInputRef}
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  onChange={async (e) => {
-                    const file = e.target.files?.[0];
-                    e.target.value = '';
-                    if (!file) return;
-                    await handleGfUpload(file);
-                  }}
-                />
+              <div className="overflow-hidden rounded-xl border border-zinc-950/10 dark:border-white/10 bg-zinc-950/[0.02] dark:bg-white/[0.02]">
+                <div className="grid grid-cols-7 border-b border-zinc-950/5 dark:border-white/5 text-center text-[11px] font-medium text-zinc-400">
+                  {WEEKDAY_HEADERS.map((d, idx) => (
+                    <div key={`${d}-${idx}`} className="py-1.5">
+                      {d}
+                    </div>
+                  ))}
+                </div>
+                <div className="grid grid-cols-7">
+                  {gridDays.map((day, idx) => {
+                    const dayIso = toIsoDate(day);
+                    const inMonth = day.getMonth() === currentMonth;
+                    const goal = dateGoals[dayIso];
+                    const currentShift = shiftKey(roster?.rows[selectedEmployee]?.[dayIso] ?? 'OFF');
+                    const isRightCol = (idx + 1) % 7 === 0;
+                    const isHoliday = isNationalHoliday(dayIso);
 
-                {!gfSchedule ? (
+                    return (
+                      <button
+                        key={dayIso}
+                        type="button"
+                        disabled={!inMonth}
+                        onClick={() => inMonth && handleCycleDateGoal(dayIso)}
+                        className={`flex flex-col items-center justify-center py-1.5 min-h-[44px] border-b ${
+                          !isRightCol ? 'border-r' : ''
+                        } border-zinc-950/[0.05] dark:border-white/[0.05] transition-colors ${
+                          !inMonth
+                            ? 'opacity-20 cursor-default'
+                            : goal
+                            ? 'bg-blue-500/10 dark:bg-blue-500/15 cursor-pointer'
+                            : 'hover:bg-zinc-950/[0.04] dark:hover:bg-white/[0.04] cursor-pointer'
+                        }`}
+                      >
+                        <span
+                          className={`text-[12px] font-medium leading-none ${
+                            isHoliday
+                              ? 'text-red-500 font-semibold'
+                              : 'text-zinc-700 dark:text-zinc-300'
+                          }`}
+                        >
+                          {day.getDate()}
+                        </span>
+
+                        {inMonth && (
+                          goal ? (
+                            <span
+                              className={`mt-1 rounded-full px-1.5 py-[1px] text-[9px] font-bold leading-none ${goalBadgeClasses(goal)}`}
+                            >
+                              {goal}
+                            </span>
+                          ) : (
+                            <span className="mt-1 text-[9px] text-zinc-400 dark:text-zinc-500 leading-none">
+                              {currentShift === 'OFF' ? '·' : currentShift}
+                            </span>
+                          )
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* GF Schedule Compact Status */}
+          {isGfMode && (
+            <div className="space-y-2">
+              {gfSchedule ? (
+                <div className="flex items-center justify-between gap-2 rounded-xl bg-pink-500/10 px-3 py-2 text-[12px]">
+                  <div className="flex items-center gap-2 min-w-0 text-pink-700 dark:text-pink-300">
+                    <Heart className="size-3.5 shrink-0 text-pink-500" />
+                    <span className="truncate font-medium">{gfSchedule.fileName}</span>
+                  </div>
                   <button
                     type="button"
                     disabled={isParsingGf}
-                    onClick={() => {
-                      setGfError(null);
-                      gfFileInputRef.current?.click();
-                    }}
-                    className="w-full flex flex-col items-center justify-center gap-1.5 rounded-2xl border border-dashed border-pink-500/40 bg-pink-500/5 hover:bg-pink-500/10 py-4 px-3 text-center transition-colors cursor-pointer"
+                    onClick={() => gfFileInputRef.current?.click()}
+                    className="shrink-0 rounded-full bg-pink-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-pink-600 dark:text-pink-300 hover:bg-pink-500/25 cursor-pointer"
                   >
-                    {isParsingGf ? (
-                      <Loader2 className="size-5 animate-spin text-pink-500" />
-                    ) : (
-                      <UploadCloud className="size-5 text-pink-500" />
-                    )}
-                    <span className="text-[12px] font-bold text-pink-600 dark:text-pink-300">
-                      {isParsingGf ? 'Reading GF Schedule Screenshot...' : 'Upload Her Schedule Screenshot'}
-                    </span>
-                    <span className="text-[10px] text-zinc-500 dark:text-zinc-400">
-                      Matches your shifts & OFF days to align with hers
-                    </span>
+                    {isParsingGf ? 'Reading...' : 'Change'}
                   </button>
-                ) : (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-pink-500/25 bg-pink-500/10 px-3 py-2.5 text-[11px]">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <Heart className="size-3.5 shrink-0 text-pink-500" />
-                      <span className="font-semibold text-pink-700 dark:text-pink-200 truncate">
-                        {gfSchedule.fileName}
-                      </span>
-                      <span className="shrink-0 rounded-full bg-pink-500/20 px-2 py-0.5 text-[10px] font-bold text-pink-700 dark:text-pink-200">
-                        {gfSchedule.confidence} · {gfSchedule.coloredDaysCount}d
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={isParsingGf}
-                      onClick={() => gfFileInputRef.current?.click()}
-                      className="shrink-0 rounded-lg bg-pink-500/20 px-2.5 py-1 font-bold text-pink-700 dark:text-pink-200 hover:bg-pink-500/30 transition-colors cursor-pointer"
-                    >
-                      {isParsingGf ? 'Reading...' : 'Re-upload'}
-                    </button>
-                  </div>
-                )}
-
-                {gfError && (
-                  <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11px] font-medium text-rose-600 dark:text-rose-400">
-                    {gfError}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Solve / Cancel Action Row */}
-          <div className="border-t border-zinc-950/5 dark:border-white/5 pt-3.5 space-y-2">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={isSolving || !roster || !selectedEmployee}
-                onClick={() => runSolver()}
-                className={`flex-1 flex items-center justify-center gap-2 rounded-2xl py-3 text-[14px] font-bold text-white shadow-lg active:scale-[0.98] transition-all cursor-pointer disabled:opacity-60 ${
-                  goalMode === 'GF_ALIGNMENT'
-                    ? 'bg-pink-500 hover:bg-pink-600 shadow-pink-500/25'
-                    : 'bg-blue-500 hover:bg-blue-600 shadow-blue-500/25'
-                }`}
-              >
-                {isSolving ? <Loader2 className="size-4 animate-spin" /> : <Sparkles className="size-4" />}
-                <span>{isSolving ? 'Searching Solutions...' : 'Find Solution'}</span>
-              </button>
-
-              {isSolving && (
+                </div>
+              ) : (
                 <button
                   type="button"
-                  onClick={handleCancelSolve}
-                  className="flex items-center justify-center gap-1.5 rounded-2xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-[13px] font-bold text-rose-600 dark:text-rose-400 hover:bg-rose-500/20 active:scale-[0.98] transition-all cursor-pointer"
+                  disabled={isParsingGf}
+                  onClick={() => {
+                    setGfError(null);
+                    gfFileInputRef.current?.click();
+                  }}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-pink-500/40 bg-pink-500/5 py-3 text-[13px] font-semibold text-pink-600 dark:text-pink-300 hover:bg-pink-500/10 transition-colors cursor-pointer"
                 >
-                  <X className="size-4" />
-                  <span>Cancel</span>
+                  {isParsingGf ? (
+                    <Loader2 className="size-4 animate-spin" />
+                  ) : (
+                    <UploadCloud className="size-4" />
+                  )}
+                  <span>{isParsingGf ? 'Reading schedule...' : 'Upload GF Schedule Screenshot'}</span>
                 </button>
               )}
-            </div>
 
-            {isSolving && progress && (
-              <div className="flex items-center justify-between text-[11px] font-mono text-zinc-500 dark:text-zinc-400 px-1">
-                <span>Depth {progress.depth} · {progress.evaluated} states evaluated</span>
-                <span>Best score: {progress.bestScore}</span>
-              </div>
+              {gfError && (
+                <p className="px-1 text-[12px] text-rose-500 dark:text-rose-400">{gfError}</p>
+              )}
+            </div>
+          )}
+
+          {/* Primary Action Button */}
+          <div className="flex items-center gap-2 pt-0.5">
+            {isSolving ? (
+              <button
+                type="button"
+                onClick={handleCancelSolve}
+                className="flex w-full items-center justify-center gap-2 rounded-xl bg-zinc-950/[0.06] dark:bg-white/10 py-3 text-[14px] font-semibold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-950/10 dark:hover:bg-white/15 active:scale-[0.99] transition-all cursor-pointer"
+              >
+                <Loader2 className="size-4 animate-spin text-blue-500" />
+                <span>Cancel</span>
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={!roster || !selectedEmployee || isParsingGf}
+                  onClick={() => runSolver()}
+                  className={`flex flex-1 items-center justify-center gap-2 rounded-xl py-3 text-[14px] font-semibold text-white shadow-sm active:scale-[0.99] transition-all cursor-pointer disabled:opacity-50 ${
+                    isGfMode
+                      ? 'bg-pink-500 hover:bg-pink-600'
+                      : 'bg-blue-500 hover:bg-blue-600'
+                  }`}
+                >
+                  <Sparkles className="size-4" />
+                  <span>Find Swaps</span>
+                </button>
+
+                {hasMultipleSolutions && solverResult && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedSolutionIdx((prev) => (prev + 1) % solverResult.solutions.length)
+                    }
+                    className="shrink-0 rounded-xl bg-zinc-950/[0.06] dark:bg-white/10 px-4 py-3 text-[14px] font-semibold text-zinc-800 dark:text-zinc-100 hover:bg-zinc-950/10 dark:hover:bg-white/15 active:scale-[0.99] transition-all cursor-pointer"
+                  >
+                    Try Another
+                  </button>
+                )}
+              </>
             )}
           </div>
         </div>
       </div>
 
-      {/* Results Section */}
+      {/* Results (only shown after solving) */}
       {solverResult && (
         <div className="space-y-4">
-          {/* No Solution / Error / Aborted Banner */}
-          {(!solverResult.possible || !activeSolution) && (
+          {/* 1-line Status Banner */}
+          {!solverResult.possible || !activeSolution ? (
             <div
-              className={`p-4 rounded-2xl border ${
+              className={`flex items-center gap-2.5 rounded-2xl border px-4 py-3 text-[13px] font-medium ${
                 solverResult.aborted
-                  ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                  : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-400'
+                  ? 'border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                  : 'border-rose-500/25 bg-rose-500/10 text-rose-700 dark:text-rose-400'
               }`}
             >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 font-bold text-[15px]">
-                  <AlertCircle className="size-5 shrink-0" />
-                  <span>{solverResult.aborted ? 'Search Cancelled' : 'No Solution Found'}</span>
-                </div>
-                <span className="text-[11px] font-mono opacity-75">{Math.round(solverResult.elapsedMs)}ms</span>
-              </div>
-              <p className="mt-1.5 text-[12px] leading-relaxed opacity-90">
-                {solverResult.error ||
-                  'No rule-compliant swap chain could satisfy the selected goals within the search budget. Try fewer date constraints or another shift target.'}
-              </p>
+              <AlertCircle className="size-4 shrink-0" />
+              <span className="truncate">
+                {solverResult.aborted
+                  ? 'Search cancelled.'
+                  : solverResult.error || 'No swaps found for that goal. Try another option.'}
+              </span>
             </div>
-          )}
-
-          {/* Active Solution View */}
-          {solverResult.possible && activeSolution && (
+          ) : (
             <>
-              {/* Alternative Solution Path Selector */}
+              <div className="flex items-center gap-2.5 rounded-2xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-3 text-[13px] font-medium text-emerald-700 dark:text-emerald-300">
+                <CheckCircle2 className="size-4 shrink-0 text-emerald-500" />
+                <span className="truncate">{activeSolution.summary}</span>
+              </div>
+
+              {/* Segmented Option Pill (when multiple solutions exist) */}
               {solverResult.solutions.length > 1 && (
-                <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
+                <div className="flex items-center gap-1 rounded-xl bg-zinc-950/[0.05] dark:bg-white/[0.06] p-1">
                   {solverResult.solutions.map((sol, idx) => {
                     const isActive = idx === selectedSolutionIdx;
                     return (
@@ -800,370 +681,178 @@ export default function SolverTab({
                         key={sol.id}
                         type="button"
                         onClick={() => setSelectedSolutionIdx(idx)}
-                        className={`shrink-0 flex items-center gap-1.5 rounded-2xl px-3.5 py-2 text-[12px] font-bold transition-all cursor-pointer border ${
+                        className={`flex-1 rounded-lg py-1.5 text-[12px] font-semibold transition-all cursor-pointer ${
                           isActive
-                            ? 'border-blue-500 bg-blue-500 text-white shadow-md shadow-blue-500/20'
-                            : 'border-zinc-950/10 dark:border-white/10 bg-zinc-950/5 dark:bg-white/5 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-950/10 dark:hover:bg-white/10'
-                        }`}
-                      >
-                        <span>Option {idx + 1}</span>
-                        <span className={`text-[10px] font-medium ${isActive ? 'text-blue-100' : 'text-zinc-400'}`}>
-                          · {sol.label}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* Compliance & Before/After Summary Card */}
-              <div className={`p-4 ${glassCardClass} space-y-3.5`}>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    {activeSolution.tier === 0 && activeSolution.isFullyCompliant ? (
-                      <CheckCircle2 className="size-5 shrink-0 text-emerald-500" />
-                    ) : (
-                      <AlertTriangle className="size-5 shrink-0 text-amber-500" />
-                    )}
-                    <span className="font-bold text-[15px] text-zinc-900 dark:text-zinc-100">
-                      {activeSolution.label}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-1.5">
-                    <span
-                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
-                        activeSolution.tier === 0 && activeSolution.isFullyCompliant
-                          ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                          : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                      }`}
-                    >
-                      <ShieldCheck className="size-3" />
-                      {activeSolution.tier === 0 && activeSolution.isFullyCompliant
-                        ? 'Tier 0 Compliant'
-                        : `Tier ${activeSolution.tier} Review`}
-                    </span>
-
-                    <span className="rounded-full bg-blue-500/15 px-2.5 py-0.5 text-[10px] font-bold text-blue-600 dark:text-blue-300">
-                      {activeSolution.score} / {activeSolution.maxScore} targets
-                    </span>
-
-                    <span className="text-[10px] font-mono text-zinc-400">
-                      {Math.round(solverResult.elapsedMs)}ms
-                    </span>
-                  </div>
-                </div>
-
-                <p className="text-[12px] leading-relaxed text-zinc-600 dark:text-zinc-300">
-                  {activeSolution.summary}
-                </p>
-
-                {/* Before -> After 4-column Shift Count Delta Pills */}
-                <div className="grid grid-cols-4 gap-2 pt-1">
-                  {(['M', 'A', 'N', 'OFF'] as (keyof ShiftCounts)[]).map((code) => {
-                    const before = activeSolution.beforeCounts[code];
-                    const after = activeSolution.afterCounts[code];
-                    const delta = after - before;
-                    const c = colorFor(code);
-                    return (
-                      <div
-                        key={code}
-                        className="rounded-xl border border-zinc-950/5 dark:border-white/5 bg-zinc-950/[0.03] dark:bg-white/[0.03] p-2 text-center"
-                      >
-                        <div className="flex items-center justify-center gap-1">
-                          <span className={`rounded px-1.5 py-0.5 text-[10px] font-extrabold ${code === 'OFF' ? 'bg-zinc-500/15 text-zinc-600 dark:text-zinc-300' : `${c.bg} ${c.text}`}`}>
-                            {code}
-                          </span>
-                          {delta !== 0 && (
-                            <span
-                              className={`text-[10px] font-bold ${
-                                delta > 0
-                                  ? 'text-emerald-600 dark:text-emerald-400'
-                                  : 'text-rose-500 dark:text-rose-400'
-                              }`}
-                            >
-                              {delta > 0 ? `+${delta}` : delta}
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-1 flex items-center justify-center gap-1 text-[12px] font-mono font-bold text-zinc-800 dark:text-zinc-200">
-                          <span className="text-zinc-400">{before}</span>
-                          <ArrowRight className="size-3 text-zinc-400" />
-                          <span>{after}</span>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {activeSolution.warnings.length > 0 && (
-                  <div className="rounded-xl border border-amber-500/25 bg-amber-500/10 p-2.5 text-[11px] text-amber-700 dark:text-amber-300 space-y-1">
-                    {activeSolution.warnings.map((w, idx) => (
-                      <div key={idx} className="flex items-start gap-1.5">
-                        <AlertTriangle className="size-3.5 shrink-0 mt-0.5" />
-                        <span>{w}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Swap Step Cards */}
-              {activeSolution.swaps.length > 0 && (
-                <div className={`p-4 ${glassCardClass}`}>
-                  <div className="flex items-center justify-between mb-3">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
-                      Swap Steps ({activeSolution.swaps.length})
-                    </span>
-                    <span className="text-[10px] text-zinc-400 font-mono">
-                      {activeSolution.swaps.filter((s) => s.status === 'good').length} optimal
-                    </span>
-                  </div>
-
-                  <div className="space-y-2.5">
-                    {activeSolution.swaps.map((step) => {
-                      const stepKey = `${step.stepIndex}-${step.otherEmployee}-${step.primaryDate}`;
-                      const isSending = sendingStepKey === stepKey;
-                      const sentMessage = sentStepKeys[stepKey];
-
-                      return (
-                        <div
-                          key={stepKey}
-                          className="rounded-2xl border border-zinc-950/5 dark:border-white/10 bg-zinc-950/[0.03] dark:bg-white/5 p-3.5 text-[13px] space-y-2.5"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-blue-500/15 text-[10px] font-extrabold text-blue-600 dark:text-blue-400">
-                                {step.stepIndex + 1}
-                              </span>
-                              <div className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-zinc-950/10 dark:bg-white/10 text-[10px] font-bold">
-                                {initials(step.otherEmployee)}
-                              </div>
-                              <span className="font-semibold truncate text-zinc-900 dark:text-zinc-100">
-                                {step.otherEmployee}
-                              </span>
-                            </div>
-
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <span className="rounded-full bg-zinc-950/5 dark:bg-white/10 px-2 py-0.5 text-[10px] font-semibold text-zinc-600 dark:text-zinc-300">
-                                {formatSwapTypeLabel(step.type)}
-                              </span>
-                              <span
-                                className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                                  step.status === 'good'
-                                    ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                                    : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                                }`}
-                              >
-                                Tier {step.tier}
-                              </span>
-                            </div>
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
-                            <span className="rounded-lg bg-blue-500/10 px-2 py-0.5 text-blue-600 dark:text-blue-400 font-bold">
-                              {shiftLabel(step.from)} → {shiftLabel(step.to)}
-                            </span>
-                            <span className="text-zinc-500 dark:text-zinc-400">{step.isoDateLabel}</span>
-                          </div>
-
-                          <p className="text-[12px] font-medium text-zinc-700 dark:text-zinc-200 leading-snug">
-                            {step.description}
-                          </p>
-
-                          {/* One-Click Actions */}
-                          <div className="flex flex-wrap items-center gap-2 pt-1">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onPreviewSwap({
-                                  rows: step.rowsAfterStep,
-                                  partner: step.otherEmployee,
-                                  groupLabel: `Step ${step.stepIndex + 1} · ${step.isoDateLabel}`,
-                                  note: step.description,
-                                })
-                              }
-                              className="flex items-center gap-1.5 rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-3 py-1.5 text-[11px] font-bold text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 active:scale-95 transition-all cursor-pointer"
-                            >
-                              <Eye className="size-3.5" />
-                              <span>Preview</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              disabled={isSending || Boolean(sentMessage)}
-                              onClick={() => handleSendStepRequest(step)}
-                              className={`flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-bold active:scale-95 transition-all cursor-pointer disabled:cursor-default ${
-                                sentMessage
-                                  ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30'
-                                  : 'bg-blue-500 hover:bg-blue-600 text-white shadow-sm shadow-blue-500/20'
-                              }`}
-                            >
-                              {isSending ? (
-                                <Loader2 className="size-3.5 animate-spin" />
-                              ) : sentMessage ? (
-                                <Check className="size-3.5" />
-                              ) : (
-                                <Send className="size-3.5" />
-                              )}
-                              <span>{sentMessage ? 'Sent' : isSending ? 'Sending...' : 'Send Request'}</span>
-                            </button>
-
-                            {sentMessage && (
-                              <span className="text-[10px] text-emerald-600 dark:text-emerald-400 truncate">
-                                {sentMessage}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {/* Interactive Before / After / Diff Calendar */}
-              <div className={`overflow-hidden ${glassCardClass}`}>
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-950/5 dark:border-white/5 px-4 py-3">
-                  <div>
-                    <h3 className="flex items-center gap-1.5 text-[13px] font-bold text-zinc-900 dark:text-zinc-100">
-                      <Calendar className="size-4 text-blue-500" />
-                      <span>Schedule Diff Preview</span>
-                    </h3>
-                    <p className="text-[11px] text-zinc-400">
-                      {monthTitle} · Blue highlights indicate changed shifts
-                    </p>
-                  </div>
-
-                  {/* Diff / After / Before Toggle */}
-                  <div className="flex items-center gap-1 rounded-xl bg-zinc-950/5 dark:bg-white/5 p-1 text-[11px] font-bold">
-                    {([
-                      { id: 'diff', label: 'Diff' },
-                      { id: 'after', label: 'After' },
-                      { id: 'before', label: 'Before' },
-                    ] as const).map((tab) => (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        onClick={() => setCalendarDiffMode(tab.id)}
-                        className={`rounded-lg px-2.5 py-1 transition-all cursor-pointer ${
-                          calendarDiffMode === tab.id
                             ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-sm'
                             : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
                         }`}
                       >
-                        {tab.label}
+                        {idx === 0 ? 'Best' : `Option ${idx + 1}`}
                       </button>
-                    ))}
-                  </div>
+                    );
+                  })}
                 </div>
+              )}
 
-                <div className="w-full">
-                  <div className="grid grid-cols-7 border-b border-zinc-950/5 dark:border-white/5 bg-zinc-950/[0.02] dark:bg-white/[0.02] text-center text-[10px] font-semibold text-zinc-400">
-                    {WEEKDAY_HEADERS.map((day, i) => (
-                      <div key={`${day}-${i}`} className="py-2">
-                        {day}
-                      </div>
-                    ))}
-                  </div>
+              {/* Grouped Swap List */}
+              {activeSolution.swaps.length > 0 && (
+                <div className={`rounded-2xl ${glassCardClass} divide-y divide-zinc-950/5 dark:divide-white/5`}>
+                  {activeSolution.swaps.map((step) => {
+                    const stepKey = `${step.stepIndex}-${step.otherEmployee}-${step.primaryDate}`;
+                    const isSending = sendingStepKey === stepKey;
+                    const sentMessage = sentStepKeys[stepKey];
 
-                  <div className="grid grid-cols-7 text-center">
-                    {gridDays.map((day, idx) => {
-                      const dayIso = toIsoDate(day);
-                      const origShift = shiftKey(roster?.rows[selectedEmployee]?.[dayIso] ?? 'OFF');
-                      const finalShift = shiftKey(activeSolution.finalRows[selectedEmployee]?.[dayIso] ?? 'OFF');
-                      const isCurrentMonth = day.getMonth() === currentMonth;
-                      const isChanged = isCurrentMonth && finalShift !== origShift;
-                      const displayedShift = calendarDiffMode === 'before' ? origShift : finalShift;
-                      const isOff = displayedShift === 'OFF';
-                      const colors = colorFor(displayedShift);
-                      const isRightColumn = (idx + 1) % 7 === 0;
-                      const isHoliday = isNationalHoliday(dayIso);
-                      const dateGoal = dateGoals[dayIso];
-                      const gfShift = gfSchedule?.shiftsByDate[dayIso];
+                    return (
+                      <div
+                        key={stepKey}
+                        className="flex items-center justify-between gap-3 px-4 py-3"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="flex size-9 shrink-0 items-center justify-center rounded-full bg-zinc-950/[0.06] dark:bg-white/10 text-[11px] font-bold text-zinc-700 dark:text-zinc-200">
+                            {initials(step.otherEmployee)}
+                          </div>
+                          <div className="min-w-0">
+                            <p className="truncate text-[14px] font-semibold text-zinc-900 dark:text-zinc-100">
+                              {step.otherEmployee}
+                            </p>
+                            <p className="truncate text-[12px] text-zinc-500 dark:text-zinc-400">
+                              {step.isoDateLabel} · {step.from} → {step.to}
+                            </p>
+                          </div>
+                        </div>
 
-                      return (
-                        <div
-                          key={dayIso}
-                          className={`flex flex-col items-center justify-center p-1 min-h-[50px] sm:min-h-[54px] border-b ${
-                            !isRightColumn ? 'border-r' : ''
-                          } border-zinc-950/[0.05] dark:border-white/[0.06] transition-colors ${
-                            !isCurrentMonth
-                              ? 'opacity-25 bg-zinc-950/[0.02] dark:bg-white/[0.02]'
-                              : isChanged && calendarDiffMode !== 'before'
-                              ? 'bg-blue-500/10 dark:bg-blue-500/15'
-                              : isHoliday
-                              ? 'bg-red-500/5'
-                              : ''
-                          }`}
-                        >
-                          <span
-                            className={`text-[12px] font-semibold ${
-                              !isCurrentMonth
-                                ? 'text-zinc-400 dark:text-zinc-500'
-                                : isHoliday
-                                ? 'text-red-500 font-bold'
-                                : 'text-zinc-800 dark:text-zinc-200'
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onPreviewSwap({
+                                rows: step.rowsAfterStep,
+                                partner: step.otherEmployee,
+                                groupLabel: `Step ${step.stepIndex + 1} · ${step.isoDateLabel}`,
+                                note: step.description,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-full bg-zinc-950/[0.06] dark:bg-white/10 px-2.5 py-1.5 text-[12px] font-semibold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-950/10 dark:hover:bg-white/15 active:scale-95 transition-all cursor-pointer"
+                          >
+                            <Eye className="size-3.5" />
+                            <span>Preview</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isSending || Boolean(sentMessage)}
+                            onClick={() => handleSendStepRequest(step)}
+                            className={`inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-[12px] font-semibold active:scale-95 transition-all cursor-pointer disabled:cursor-default ${
+                              sentMessage
+                                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                : 'bg-blue-500 hover:bg-blue-600 text-white'
                             }`}
                           >
-                            {day.getDate()}
-                          </span>
-
-                          {calendarDiffMode === 'diff' && isChanged ? (
-                            <span
-                              className={`mt-0.5 inline-flex items-center justify-center rounded-full px-1.5 py-[1px] text-[9px] font-extrabold leading-none ring-1 ring-blue-500/70 ${
-                                finalShift === 'OFF'
-                                  ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
-                                  : `${colors.bg} ${colors.text}`
-                              }`}
-                            >
-                              {origShift}→{finalShift}
-                            </span>
-                          ) : isOff ? (
-                            <span
-                              className={`mt-1 size-1.5 rounded-full ${
-                                isChanged && calendarDiffMode === 'after'
-                                  ? 'bg-blue-500 ring-2 ring-blue-500/40'
-                                  : 'bg-zinc-300 dark:bg-zinc-600'
-                              }`}
-                            />
-                          ) : (
-                            <span
-                              className={`mt-0.5 inline-flex items-center justify-center rounded-full px-1.5 py-[1px] text-[9px] font-bold leading-none ${colors.bg} ${colors.text} ${
-                                isChanged && calendarDiffMode === 'after' ? 'ring-2 ring-blue-500 font-extrabold' : ''
-                              }`}
-                            >
-                              {displayedShift}
-                            </span>
-                          )}
-
-                          {isCurrentMonth && goalMode === 'GF_ALIGNMENT' && gfShift && (
-                            <span
-                              className={`mt-0.5 text-[8px] font-semibold leading-none ${
-                                finalShift === gfShift
-                                  ? 'text-emerald-600 dark:text-emerald-400'
-                                  : 'text-pink-500/80 dark:text-pink-400/80'
-                              }`}
-                            >
-                              GF:{gfShift}
-                            </span>
-                          )}
-
-                          {isCurrentMonth && goalMode === 'DATE_GOALS' && dateGoal && (
-                            <span
-                              className={`mt-0.5 text-[8px] font-bold leading-none ${
-                                finalShift === dateGoal
-                                  ? 'text-emerald-600 dark:text-emerald-400'
-                                  : 'text-amber-500'
-                              }`}
-                            >
-                              {finalShift === dateGoal ? '✓' : `→${dateGoal}`}
-                            </span>
-                          )}
+                            {isSending ? (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            ) : sentMessage ? (
+                              <Check className="size-3.5" />
+                            ) : (
+                              <Send className="size-3.5" />
+                            )}
+                            <span>{sentMessage ? 'Sent' : isSending ? 'Sending' : 'Send'}</span>
+                          </button>
                         </div>
-                      );
-                    })}
-                  </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Resulting Schedule Calendar */}
+              <div className={`overflow-hidden rounded-2xl ${glassCardClass}`}>
+                <div className="flex items-center justify-between border-b border-zinc-950/5 dark:border-white/5 px-4 py-3">
+                  <span className="text-[14px] font-semibold text-zinc-900 dark:text-zinc-100">
+                    {monthTitle}
+                  </span>
+                  <span className="text-[12px] text-zinc-400">
+                    Blue = changed
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-7 border-b border-zinc-950/5 dark:border-white/5 text-center text-[11px] font-medium text-zinc-400">
+                  {WEEKDAY_HEADERS.map((day, i) => (
+                    <div key={`${day}-${i}`} className="py-2">
+                      {day}
+                    </div>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-7 text-center">
+                  {gridDays.map((day, idx) => {
+                    const dayIso = toIsoDate(day);
+                    const origShift = shiftKey(roster?.rows[selectedEmployee]?.[dayIso] ?? 'OFF');
+                    const finalShift = shiftKey(activeSolution.finalRows[selectedEmployee]?.[dayIso] ?? 'OFF');
+                    const isCurrentMonth = day.getMonth() === currentMonth;
+                    const isChanged = isCurrentMonth && finalShift !== origShift;
+                    const isOff = finalShift === 'OFF';
+                    const colors = colorFor(finalShift);
+                    const isRightColumn = (idx + 1) % 7 === 0;
+                    const isHoliday = isNationalHoliday(dayIso);
+                    const gfShift = gfSchedule?.shiftsByDate[dayIso];
+
+                    return (
+                      <div
+                        key={dayIso}
+                        className={`flex flex-col items-center justify-center p-1 min-h-[48px] border-b ${
+                          !isRightColumn ? 'border-r' : ''
+                        } border-zinc-950/[0.05] dark:border-white/[0.05] ${
+                          !isCurrentMonth
+                            ? 'opacity-20'
+                            : isChanged
+                            ? 'bg-blue-500/10 dark:bg-blue-500/15 ring-1 ring-inset ring-blue-500/40'
+                            : ''
+                        }`}
+                      >
+                        <span
+                          className={`text-[12px] font-medium leading-none ${
+                            !isCurrentMonth
+                              ? 'text-zinc-400'
+                              : isHoliday
+                              ? 'text-red-500 font-semibold'
+                              : 'text-zinc-800 dark:text-zinc-200'
+                          }`}
+                        >
+                          {day.getDate()}
+                        </span>
+
+                        {isOff ? (
+                          <span
+                            className={`mt-1.5 size-1.5 rounded-full ${
+                              isChanged
+                                ? 'bg-blue-500 ring-2 ring-blue-500/30'
+                                : 'bg-zinc-300 dark:bg-zinc-600'
+                            }`}
+                          />
+                        ) : (
+                          <span
+                            className={`mt-1 inline-flex items-center justify-center rounded-full px-1.5 py-[1px] text-[9px] font-bold leading-none ${colors.bg} ${colors.text} ${
+                              isChanged ? 'ring-1 ring-blue-500' : ''
+                            }`}
+                          >
+                            {finalShift}
+                          </span>
+                        )}
+
+                        {isCurrentMonth && isGfMode && gfShift && (
+                          <span
+                            className={`mt-0.5 text-[8px] font-semibold leading-none ${
+                              finalShift === gfShift
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-pink-500/80 dark:text-pink-400/80'
+                            }`}
+                          >
+                            GF:{gfShift}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             </>

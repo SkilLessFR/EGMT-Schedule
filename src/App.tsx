@@ -826,6 +826,7 @@ export default function App() {
     partner: string;
     groupLabel: string;
     note?: string;
+    returnToTab?: 'solver';
   } | null>(null);
   const handleTabChange = useCallback((tab: 'calendar' | 'reports' | 'tasks' | 'settings' | 'solver' | 'builder') => {
     setActiveTab(tab);
@@ -1323,6 +1324,20 @@ export default function App() {
                             View {(selectedEmployee === swapPreview.requester ? swapPreview.partner : swapPreview.requester).split(' ')[0]}
                           </span>
                         </button>
+                        {swapPreview.returnToTab === 'solver' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedEmployee(swapPreview.requester);
+                              setSwapPreview(null);
+                              setActiveTab('solver');
+                            }}
+                            className="flex items-center gap-1 rounded-xl bg-blue-500 hover:bg-blue-600 px-3 py-1.5 text-[11px] font-bold text-white shadow-sm transition-all active:scale-95 cursor-pointer"
+                          >
+                            <ChevronLeft className="size-3.5" />
+                            <span>Back to Solver</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -1374,7 +1389,7 @@ export default function App() {
               </div>
             )}
 
-            {activeTab === 'solver' && (
+            <div className={activeTab === 'solver' ? 'contents' : 'hidden'}>
               <SolverTab
                 roster={roster}
                 currentMonth={currentMonth}
@@ -1401,11 +1416,12 @@ export default function App() {
                     partner,
                     groupLabel,
                     note,
+                    returnToTab: 'solver',
                   });
                   setActiveTab('calendar');
                 }}
               />
-            )}
+            </div>
             {activeTab === 'builder' && (
               <div className="w-full px-4 pb-48 pt-4 sm:px-5 lg:px-0 lg:pb-8">
                 {/* Mobile Fallback Notice */}
